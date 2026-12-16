@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Oculus Desktop</vendor>
+  <vendor_url>https://oculusdesktop.com</vendor_url>
+  <action id="com.oculusdesktop.disks.opal-status">
+    <description>Check a drive’s self-encryption</description>
+    <message>Authentication is required to check a drive</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">opal-status</annotate>
+  </action>
+  <action id="com.oculusdesktop.disks.tpm-enroll">
+    <description>Unlock a volume with the security chip</description>
+    <message>Authentication is required to unlock a volume at startup</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">tpm-enroll</annotate>
+  </action>
+  <action id="com.oculusdesktop.disks.tpm-remove">
+    <description>Stop unlocking with the security chip</description>
+    <message>Authentication is required to change how a volume is unlocked</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">tpm-remove</annotate>
+  </action>
+  <action id="com.oculusdesktop.disks.encrypt">
+    <description>Encrypt a volume</description>
+    <message>Authentication is required to encrypt a volume</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">encrypt</annotate>
+  </action>
+  <action id="com.oculusdesktop.disks.schedule-os-encrypt">
+    <description>Encrypt the system volume</description>
+    <message>Authentication is required to encrypt this computer</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">schedule-os-encrypt</annotate>
+  </action>
+  <action id="com.oculusdesktop.disks.resume">
+    <description>Resume encrypting a volume</description>
+    <message>Authentication is required to encrypt a volume</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">resume</annotate>
+  </action>
+  <action id="com.oculusdesktop.disks.format-opal">
+    <description>Format with hardware encryption</description>
+    <message>Authentication is required to format a volume</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">format-opal</annotate>
+  </action>
+  <action id="com.oculusdesktop.disks.factory-reset">
+    <description>Factory reset a drive</description>
+    <message>Authentication is required to wipe a drive</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">factory-reset</annotate>
+  </action>
+  <action id="com.oculusdesktop.disks.delete">
+    <description>Delete a partition</description>
+    <message>Authentication is required to delete a partition</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">delete</annotate>
+  </action>
+  <action id="com.oculusdesktop.disks.format">
+    <description>Format a volume</description>
+    <message>Authentication is required to format a volume</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">format</annotate>
+  </action>
+  <action id="com.oculusdesktop.disks.erase">
+    <description>Erase a drive</description>
+    <message>Authentication is required to erase a drive</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">erase</annotate>
+  </action>
+</policyconfig>

@@ -1,0 +1,651 @@
+#!/usr/bin/python3
+# SPDX-FileCopyrightText: 2026 Oculus Desktop Project
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Disk work run as root through pkexec by the Disks page of System Settings: what UDisks cannot do, and jobs that
+take several UDisks calls, so that each asks for a password once.
+
+  opal-status DISK               print {"supported": …, "enabled": …, "locked": …} for a self-encrypting drive
+  tpm-enroll DEVICE              let the TPM unlock a LUKS2 volume      (stdin: passphrase)
+  tpm-remove DEVICE              stop it doing so
+  encrypt DEVICE                 encrypt a volume, keeping its files    (stdin: passphrase)
+  resume DEVICE                  carry on an interrupted encryption     (stdin: passphrase)
+  delete DEVICE                  delete a partition and forget how it was mounted and unlocked
+  format DEVICE FSTYPE LABEL     the same, then format it            (stdin: passphrase to encrypt with, or nothing)
+  erase DISK TABLE               the same for a whole drive, then give it an empty "gpt" or "dos" table
+  format-opal DEVICE FSTYPE LABEL   format with the drive's own encryption (stdin: passphrase, then admin password)
+  factory-reset DISK             wipe a self-encrypting drive           (stdin: PSID)
+  schedule-os-encrypt DEVICE     encrypt the system volume at the next start
+  finish-os-encrypt              run at boot after that (by oculus-encrypt-finish.service)
+
+Secrets only ever arrive on standard input. Every command that writes checks the device again itself and does not
+trust what the page showed.
+"""
+import fcntl
+import json
+import os
+import re
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import uuid as uuid_module
+
+MIB = 1 << 20
+# What --reduce-device-size needs free at the end of the volume for the LUKS2 header
+HEADER_ROOM = 32 * MIB
+RUN_DIR = "/run/oculus-disks"
+# One file per volume whose encryption has not finished, so the page can offer to resume it after a restart
+PENDING_DIR = "/var/lib/oculus-disks/pending"
+SYSTEM_MOUNTS = ("/", "/sysroot", "/var", "/etc", "/usr", "/boot", "/boot/efi", "/efi", "/home", "/var/home")
+SYSTEM_PREFIXES = ("/var/home/", "/home/")
+
+IOC_OPAL_GET_STATUS = 0x800870EC
+OPAL_FL_SUPPORTED = 0x1
+OPAL_FL_LOCKING_ENABLED = 0x4
+OPAL_FL_LOCKED = 0x8
+
+
+class Refused(Exception):
+    """A request that must not be carried out; the message is shown to the user."""
+
+
+def run(argv, stdin=None):
+    result = subprocess.run(argv, input=stdin, capture_output=True, text=True)
+    if result.returncode != 0:
+        lines = (result.stderr or result.stdout).strip().splitlines()
+        raise Refused(lines[-1] if lines else "%s failed" % argv[0])
+    return result.stdout
+
+
+def block_device(path):
+    real = os.path.realpath(path)
+    if not real.startswith("/dev/") or not stat.S_ISBLK(os.stat(real).st_mode):
+        raise Refused("%s is not a disk or partition" % path)
+    return real
+
+
+def device_tree(device, runner=run):
+    """lsblk's description of a device and everything stacked on it"""
+    # Without --tree and NAME lsblk answers with a flat list, and what is on the device would go unchecked
+    listing = json.loads(runner([
+        "lsblk", "--json", "--bytes", "--tree", "--output",
+        "NAME,PATH,TYPE,FSTYPE,MOUNTPOINTS,SIZE,PKNAME,PARTN,UUID,RO", device,
+    ]))
+    return listing["blockdevices"][0]
+
+
+def walk(node):
+    yield node
+    for child in node.get("children") or []:
+        yield from walk(child)
+
+
+def is_system_mount(mount):
+    return mount == "[SWAP]" or mount in SYSTEM_MOUNTS or mount.startswith(SYSTEM_PREFIXES)
+
+
+def protection_reason(tree):
+    """Why a device must be left alone, or None"""
+    for node in walk(tree):
+        for mount in node.get("mountpoints") or []:
+            if mount and is_system_mount(mount):
+                return "This computer is using it (%s)" % mount
+    return None
+
+
+def room_plan(fstype, partition_end, next_start):
+    """How to free HEADER_ROOM at the end of a volume: "shrink" the filesystem or "grow" the partition."""
+    if fstype in ("btrfs", "ext4", "ntfs"):
+        return "shrink"
+    if next_start is not None and next_start - partition_end >= HEADER_ROOM:
+        return "grow"
+    raise Refused("There is no room for the encryption header: %s cannot be made smaller, and there is no free "
+                  "space after this volume" % (fstype or "this volume"))
+
+
+def partition_geometry(disk, number, runner=run):
+    """(end of partition, start of whatever follows it) in bytes"""
+    table = json.loads(runner(["sfdisk", "--json", disk]))["partitiontable"]
+    sector = table.get("sectorsize", 512)
+    partitions = sorted(table["partitions"], key=lambda p: p["start"])
+    for index, partition in enumerate(partitions):
+        if re.search(r"(?:p|[a-z])%d$" % number, partition["node"]):
+            end = (partition["start"] + partition["size"]) * sector
+            if index + 1 < len(partitions):
+                return end, partitions[index + 1]["start"] * sector
+            last = table.get("lastlba")
+            return end, (last + 1) * sector if last is not None else None
+    raise Refused("The partition was not found on the disk")
+
+
+def shrink(device, fstype, size, runner=run):
+    target = size - HEADER_ROOM
+    if fstype == "btrfs":
+        with tempfile.TemporaryDirectory(prefix="oculus-disks-") as mount:
+            runner(["mount", "-t", "btrfs", device, mount])
+            try:
+                runner(["btrfs", "filesystem", "resize", "-%d" % HEADER_ROOM, mount])
+            finally:
+                runner(["umount", mount])
+    elif fstype == "ext4":
+        # e2fsck exits 1 when it repaired something, which is fine
+        check = subprocess.run(["e2fsck", "-f", "-p", device], capture_output=True, text=True)
+        if check.returncode > 1:
+            raise Refused("The filesystem has errors that need repair first")
+        runner(["resize2fs", device, "%dK" % (target // 1024)])
+    elif fstype == "ntfs":
+        runner(["ntfsresize", "--force", "--force", "--size", str(target), device])
+        # ntfsresize leaves the volume marked for a Windows disk check, and Linux will not mount it like that
+        runner(["ntfsfix", "--clear-dirty", device])
+
+
+def check_signatures(device, fstype, runner=run):
+    """cryptsetup refuses a volume that also looks like something else, and would do so only after the shrink.
+    NTFS, FAT and exFAT boot sectors also read as an empty MBR table, which it accepts."""
+    listing = runner(["wipefs", "--json", "--no-act", device]).strip()
+    found = {s["type"] for s in json.loads(listing)["signatures"]} if listing else set()
+    if fstype in ("ntfs", "vfat", "exfat"):
+        found.discard("dos")
+    if found - {fstype}:
+        raise Refused("The volume still carries traces of an earlier format (%s), so it cannot be encrypted in "
+                      "place. Copy the files elsewhere and format it" % ", ".join(sorted(found - {fstype})))
+
+
+def make_room(device, tree, runner=run):
+    fstype = tree.get("fstype") or ""
+    size = int(tree["size"])
+    end = next_start = None
+    disk = None
+    if tree.get("type") == "part":
+        disk = "/dev/" + os.path.basename(tree["pkname"])
+        end, next_start = partition_geometry(disk, int(tree["partn"]), runner)
+
+    if room_plan(fstype, end, next_start) == "shrink":
+        shrink(device, fstype, size, runner)
+    else:
+        sectors = (size + HEADER_ROOM) // 512
+        runner(["sfdisk", "--no-reread", "--no-tell-kernel", "-N", str(tree["partn"]), disk],
+               ",%d\n" % sectors)
+        runner(["partx", "--update", "--nr", str(tree["partn"]), disk])
+
+
+def write_secret(name, secret):
+    """A root-only file on tmpfs, for a unit that outlives this process"""
+    os.makedirs(RUN_DIR, mode=0o755, exist_ok=True)
+    path = os.path.join(RUN_DIR, name + ".key")
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(secret)
+    return path
+
+
+def continue_encryption(device, uuid, passphrase, runner=run, name=None):
+    """Opens the volume, unless it is open under `name` already, and finishes encrypting it in the background,
+    where closing Settings cannot stop it."""
+    if name is None:
+        name = "luks-" + uuid
+        if not os.path.exists("/dev/mapper/" + name):
+            runner(["cryptsetup", "open", "--key-file", "-", device, name], passphrase)
+
+    os.makedirs(PENDING_DIR, mode=0o755, exist_ok=True)
+    # On disk before the work starts: it is what offers to resume after a power cut
+    with open(os.path.join(PENDING_DIR, uuid), "w") as handle:
+        os.fsync(handle.fileno())
+    directory = os.open(PENDING_DIR, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    key = write_secret(uuid, passphrase)
+    runner([
+        "systemd-run", "--unit=oculus-encrypt-" + uuid, "--collect", "--property=UMask=0022", "--",
+        os.path.realpath(__file__), "reencrypt", uuid, name,
+    ])
+
+
+def reencrypt(uuid, name, command=None):
+    """Run by the unit above: encrypts the rest of the volume, keeping the latest progress where the page reads it"""
+    key = os.path.join(RUN_DIR, uuid + ".key")
+    progress = os.path.join(RUN_DIR, uuid + ".progress")
+    command = command or [
+        "cryptsetup", "reencrypt", "--resume-only", "--active-name", name,
+        "--key-file", key, "--progress-json", "--progress-frequency", "1",
+    ]
+    try:
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
+            for line in process.stdout:
+                with open(progress + ".new", "w") as handle:
+                    handle.write(line)
+                os.replace(progress + ".new", progress)
+        if process.returncode != 0:
+            raise Refused("Encryption stopped; it can be resumed")
+        # Only now is there nothing left to resume
+        os.unlink(os.path.join(PENDING_DIR, uuid))
+    finally:
+        if os.path.exists(key):
+            os.unlink(key)
+
+def encrypt(device, passphrase, runner=run, disks=None):
+    if not passphrase:
+        raise Refused("A passphrase is needed")
+    tree = device_tree(device, runner)
+    reason = protection_reason(tree)
+    if reason:
+        raise Refused(reason)
+    if tree.get("ro"):
+        raise Refused("The volume is read-only")
+    if tree.get("fstype") == "crypto_LUKS":
+        raise Refused("The volume is already encrypted")
+    if tree.get("children") or tree.get("type") not in ("part", "disk"):
+        raise Refused("Only a partition or a drive with nothing on top of it can be encrypted")
+
+    for mount in [m for m in tree.get("mountpoints") or [] if m]:
+        # Never forced: a volume in use stops here, before anything has changed
+        runner(["umount", mount])
+
+    check_signatures(device, tree.get("fstype"), runner)
+    # A startup mount by filesystem UUID would find a locked volume
+    disks = disks or UDisks()
+    forget(disks, disks.resolve(device), "fstab")
+    make_room(device, tree, runner)
+    runner([
+        "cryptsetup", "reencrypt", "--encrypt", "--init-only", "--type", "luks2", "--batch-mode",
+        "--reduce-device-size", "%dM" % (HEADER_ROOM // MIB),
+        "--key-file", "-", device,
+    ], passphrase)
+    uuid = runner(["cryptsetup", "luksUUID", device]).strip()
+    continue_encryption(device, uuid, passphrase, runner)
+    return {"uuid": uuid}
+
+
+def resume(device, passphrase, runner=run):
+    uuid = runner(["cryptsetup", "luksUUID", device]).strip()
+    # The system volume is already open, under its own name
+    opened = [n for n in walk(device_tree(device, runner)) if n.get("type") == "crypt"]
+    name = os.path.basename(opened[0]["path"]) if opened else None
+    continue_encryption(device, uuid, passphrase, runner, name)
+    return {"uuid": uuid}
+
+
+def on_mains_power(supplies="/sys/class/power_supply"):
+    """True on a computer with no charger to speak of, or with one plugged in"""
+    found = []
+    for name in os.listdir(supplies) if os.path.isdir(supplies) else []:
+        try:
+            with open(os.path.join(supplies, name, "type")) as kind:
+                if kind.read().strip() != "Mains":
+                    continue
+            with open(os.path.join(supplies, name, "online")) as online:
+                found.append(online.read().strip() == "1")
+        except OSError:
+            continue
+    return not found or any(found)
+
+
+def keymap(path="/etc/vconsole.conf"):
+    try:
+        with open(path) as handle:
+            for line in handle:
+                key, _, value = line.strip().partition("=")
+                if key == "KEYMAP":
+                    return value.strip('"')
+    except OSError:
+        pass
+    return None
+
+
+def schedule_os_encrypt(device, runner=run, mains=on_mains_power, layout=keymap):
+    """Asks for the system volume to be encrypted at the next start, which is where it can be."""
+    system = runner(["findmnt", "--noheadings", "--nofsroot", "--output", "SOURCE", "/sysroot"]).strip()
+    if os.path.realpath(system) != device:
+        raise Refused("This is not the system volume")
+    tree = device_tree(device, runner)
+    if tree.get("fstype") not in ("btrfs", "ext4"):
+        raise Refused("Only a Btrfs or ext4 system volume can be encrypted in place")
+    # The boot loader cannot read an encrypted volume, so /boot on the system volume would leave nothing to start
+    boot = runner(["findmnt", "--noheadings", "--nofsroot", "--output", "SOURCE", "--target", "/boot"]).strip()
+    if os.path.realpath(boot) == device:
+        raise Refused("This computer needs a separate /boot partition before its system volume can be encrypted")
+    if not mains():
+        raise Refused("Plug in the charger first")
+    status = json.loads(runner(["bootc", "status", "--format", "json"]))
+    if status.get("status", {}).get("staged"):
+        raise Refused("An update is waiting to be installed. Restart first, then try again")
+
+    argument = "oculus.encrypt=%s:%s" % (tree["uuid"], uuid_module.uuid4())
+    command = ["rpm-ostree", "kargs", "--append=" + argument]
+    if layout():
+        # The passphrase is typed on the boot screen, which must use the same keyboard layout
+        command.append("--append-if-missing=rd.vconsole.keymap=" + layout())
+    runner(command)
+    return {}
+
+
+def finish_os_encrypt(runner=run, cmdline="/proc/cmdline", mapper="/dev/mapper/oculus-root"):
+    """Run at boot after the initramfs step: keeps the volume unlocking at every start and finishes encrypting it."""
+    with open(cmdline) as handle:
+        arguments = [a for a in handle.read().split() if a.startswith("oculus.encrypt=")]
+    if not arguments:
+        return {}
+    uuid = arguments[0].rsplit(":", 1)[1]
+    change = ["rpm-ostree", "kargs", "--delete-if-present=" + arguments[0]]
+
+    failed = os.path.join(RUN_DIR, "root.failed")
+    key = os.path.join(RUN_DIR, "root.key")
+    if os.path.exists(failed) or not os.path.exists(mapper):
+        # One attempt: the computer is as it was, and the page can be asked again
+        runner(change)
+        return {"encrypted": False}
+
+    runner(change + ["--append-if-missing=rd.luks.name=%s=oculus-root" % uuid])
+    if os.path.exists(key):
+        with open(key) as handle:
+            passphrase = handle.read()
+        os.unlink(key)
+        continue_encryption("/dev/disk/by-uuid/" + uuid, uuid, passphrase, runner, "oculus-root")
+    return {"encrypted": True}
+
+
+def require_luks2(device, runner=run):
+    runner(["cryptsetup", "isLuks", "--type", "luks2", device])
+
+
+class UDisks:
+    """The few UDisks calls the helper makes. It is root, so none of them asks for a password."""
+
+    NAME = "org.freedesktop.UDisks2"
+
+    def __init__(self):
+        from gi.repository import Gio, GLib
+        self.Gio, self.GLib = Gio, GLib
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+
+    def variant(self, signature, value):
+        return self.GLib.Variant(signature, value)
+
+    def call(self, path, interface, method, parameters):
+        try:
+            return self.bus.call_sync(self.NAME, path, "%s.%s" % (self.NAME, interface), method, parameters, None,
+                                      self.Gio.DBusCallFlags.NONE, self.GLib.MAXINT32, None)
+        except self.GLib.Error as error:
+            self.Gio.DBusError.strip_remote_error(error)
+            raise Refused(error.message) from error
+
+    def get(self, path, interface, name):
+        """A property's value as a variant, or None when the object has no such thing"""
+        try:
+            reply = self.bus.call_sync(
+                self.NAME, path, "org.freedesktop.DBus.Properties", "Get",
+                self.variant("(ss)", ("%s.%s" % (self.NAME, interface), name)), None,
+                self.Gio.DBusCallFlags.NONE, -1, None)
+        except self.GLib.Error:
+            return None
+        return reply.get_child_value(0).get_variant()
+
+    def resolve(self, device):
+        reply = self.bus.call_sync(
+            self.NAME, "/org/freedesktop/UDisks2/Manager", self.NAME + ".Manager", "ResolveDevice",
+            self.variant("(a{sv}a{sv})", ({"path": self.variant("s", device)}, {})), None,
+            self.Gio.DBusCallFlags.NONE, -1, None)
+        paths = reply.unpack()[0]
+        if not paths:
+            raise Refused("%s was not found" % device)
+        return paths[0]
+
+    def cleartext(self, path):
+        value = self.get(path, "Encrypted", "CleartextDevice")
+        return None if value is None or value.get_string() == "/" else value.get_string()
+
+    def mounted(self, path):
+        value = self.get(path, "Filesystem", "MountPoints")
+        return value is not None and value.n_children() > 0
+
+    def unmount(self, path):
+        self.call(path, "Filesystem", "Unmount", self.variant("(a{sv})", ({},)))
+
+    def configuration(self, path):
+        """(kind, item) for each fstab and crypttab line, the item exactly as UDisks wants it back"""
+        value = self.get(path, "Block", "Configuration")
+        if value is None:
+            return []
+        items = [value.get_child_value(i) for i in range(value.n_children())]
+        return [(item.get_child_value(0).get_string(), item) for item in items]
+
+    def remove_configuration(self, path, item):
+        options = self.variant("a{sv}", {})
+        self.call(path, "Block", "RemoveConfigurationItem", self.GLib.Variant.new_tuple(item, options))
+
+    def add_crypttab(self, path, uuid):
+        def text(value):
+            return self.variant("ay", list(value.encode() + b"\0"))
+
+        details = {
+            "name": text("luks-" + uuid), "device": text("UUID=" + uuid), "passphrase-path": text(""),
+            "passphrase-contents": text(""), "options": text("tpm2-device=auto,nofail,headless=true"),
+        }
+        self.call(path, "Block", "AddConfigurationItem",
+                  self.variant("((sa{sv})a{sv})", (("crypttab", details), {})))
+
+    def lock(self, path):
+        self.call(path, "Encrypted", "Lock", self.variant("(a{sv})", ({},)))
+
+    def delete_partition(self, path):
+        self.call(path, "Partition", "Delete", self.variant("(a{sv})", ({},)))
+
+    def format(self, path, fstype, options):
+        values = {name: self.variant("b" if isinstance(value, bool) else "s", value)
+                  for name, value in options.items()}
+        self.call(path, "Block", "Format", self.variant("(sa{sv})", (fstype, values)))
+
+
+def forget(disks, path, kind):
+    for found, item in disks.configuration(path):
+        if found == kind:
+            disks.remove_configuration(path, item)
+
+
+def release(disks, path):
+    """Unmounts a volume, forgets its startup entries and locks it, so that it can be removed. Never forced."""
+    cleartext = disks.cleartext(path)
+    content = cleartext or path
+    if disks.mounted(content):
+        disks.unmount(content)
+    forget(disks, content, "fstab")
+    forget(disks, path, "crypttab")
+    if cleartext:
+        disks.lock(path)
+
+
+def refuse_system(device, runner):
+    tree = device_tree(device, runner)
+    reason = protection_reason(tree)
+    if reason:
+        raise Refused(reason)
+    return tree
+
+
+def delete(device, runner=run, disks=None):
+    if refuse_system(device, runner).get("type") != "part":
+        raise Refused("Only a partition can be deleted")
+    disks = disks or UDisks()
+    path = disks.resolve(device)
+    release(disks, path)
+    disks.delete_partition(path)
+    return {}
+
+
+def format_volume(device, fstype, label, passphrase, runner=run, disks=None):
+    if fstype not in ("btrfs", "ext4", "exfat", "ntfs", "vfat"):
+        raise Refused("Unknown filesystem")
+    refuse_system(device, runner)
+    disks = disks or UDisks()
+    path = disks.resolve(device)
+    release(disks, path)
+
+    options = {"update-partition-type": True}
+    if label:
+        options["label"] = label
+    if fstype in ("btrfs", "ext4"):
+        options["take-ownership"] = True
+    if passphrase:
+        options["encrypt.passphrase"] = passphrase
+        options["encrypt.type"] = "luks2"
+    disks.format(path, fstype, options)
+    return {}
+
+
+def erase(device, table, runner=run, disks=None):
+    if table not in ("gpt", "dos"):
+        raise Refused("Unknown partition table")
+    tree = refuse_system(device, runner)
+    if tree.get("type") != "disk":
+        raise Refused("Only a whole drive can be erased")
+    disks = disks or UDisks()
+    for node in walk(tree):
+        # What is inside an unlocked volume goes with the volume
+        if node.get("type") in ("part", "disk"):
+            release(disks, disks.resolve(node["path"]))
+    disks.format(disks.resolve(device), table, {})
+    return {}
+
+
+def tpm_enroll(device, passphrase, runner=run, disks=None):
+    require_luks2(device, runner)
+    runner([
+        "systemd-cryptenroll", "--unlock-key-file=/dev/stdin", "--wipe-slot=tpm2", "--tpm2-device=auto",
+        "--tpm2-pcrs=7", device,
+    ], passphrase)
+    # The system volume is unlocked before crypttab is read
+    tree = device_tree(device, runner)
+    if not protection_reason(tree):
+        disks = disks or UDisks()
+        path = disks.resolve(device)
+        if not any(kind == "crypttab" for kind, _ in disks.configuration(path)):
+            disks.add_crypttab(path, tree["uuid"])
+    return {}
+
+
+def tpm_remove(device, runner=run, disks=None):
+    require_luks2(device, runner)
+    runner(["systemd-cryptenroll", "--wipe-slot=tpm2", device])
+    if not protection_reason(device_tree(device, runner)):
+        disks = disks or UDisks()
+        path = disks.resolve(device)
+        cleartext = disks.cleartext(path)
+        if cleartext:
+            forget(disks, cleartext, "fstab")
+        forget(disks, path, "crypttab")
+    return {}
+
+
+def opal_status(device):
+    descriptor = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        reply = fcntl.ioctl(descriptor, IOC_OPAL_GET_STATUS, bytes(8))
+        flags = struct.unpack("II", reply)[0]
+    except OSError:
+        flags = 0
+    finally:
+        os.close(descriptor)
+    return {
+        "supported": bool(flags & OPAL_FL_SUPPORTED),
+        "enabled": bool(flags & OPAL_FL_LOCKING_ENABLED),
+        "locked": bool(flags & OPAL_FL_LOCKED),
+    }
+
+
+def format_opal(device, fstype, label, passphrase, admin, runner=run, disks=None):
+    mkfs = {
+        "btrfs": ["mkfs.btrfs", "--force", "--label"],
+        "ext4": ["mkfs.ext4", "-F", "-L"],
+        "exfat": ["mkfs.exfat", "-L"],
+        "ntfs": ["mkfs.ntfs", "--fast", "--force", "--label"],
+        "vfat": ["mkfs.vfat", "-F", "32", "-n"],
+    }
+    if fstype not in mkfs:
+        raise Refused("Unknown filesystem")
+    if not passphrase or not admin:
+        raise Refused("A passphrase and a drive admin password are needed")
+    refuse_system(device, runner)
+    disks = disks or UDisks()
+    release(disks, disks.resolve(device))
+
+    os.makedirs(RUN_DIR, mode=0o755, exist_ok=True)
+    key = write_secret("opal-" + os.path.basename(device), passphrase)
+    try:
+        # cryptsetup asks for the drive's admin password on its standard input
+        runner(["cryptsetup", "luksFormat", "--type", "luks2", "--hw-opal-only", "--batch-mode", device, key],
+               admin + "\n")
+        uuid = runner(["cryptsetup", "luksUUID", device]).strip()
+        name = "luks-" + uuid
+        runner(["cryptsetup", "open", "--key-file", key, device, name])
+        runner(mkfs[fstype] + [label, "/dev/mapper/" + name])
+    finally:
+        os.unlink(key)
+    return {"uuid": uuid}
+
+
+def factory_reset(device, psid, runner=run):
+    reason = protection_reason(device_tree(device, runner))
+    if reason:
+        raise Refused(reason)
+    runner(["cryptsetup", "erase", "--hw-opal-factory-reset", "--batch-mode", device], psid + "\n")
+    return {}
+
+
+def read_secrets(count):
+    lines = sys.stdin.read().split("\n")
+    lines += [""] * count
+    return lines[:count]
+
+
+def main(argv):
+    commands = {
+        "opal-status": (1, 0, lambda a, s: opal_status(a[0])),
+        "tpm-enroll": (1, 1, lambda a, s: tpm_enroll(a[0], s[0])),
+        "tpm-remove": (1, 0, lambda a, s: tpm_remove(a[0])),
+        "delete": (1, 0, lambda a, s: delete(a[0])),
+        "format": (3, 1, lambda a, s: format_volume(a[0], a[1], a[2], s[0])),
+        "erase": (2, 0, lambda a, s: erase(a[0], a[1])),
+        "encrypt": (1, 1, lambda a, s: encrypt(a[0], s[0])),
+        "resume": (1, 1, lambda a, s: resume(a[0], s[0])),
+        "format-opal": (3, 2, lambda a, s: format_opal(a[0], a[1], a[2], s[0], s[1])),
+        "factory-reset": (1, 1, lambda a, s: factory_reset(a[0], s[0])),
+        "schedule-os-encrypt": (1, 0, lambda a, s: schedule_os_encrypt(a[0])),
+    }
+    if len(argv) == 3 and argv[0] == "reencrypt":
+        # Only for the transient unit; there is no polkit action for it
+        if not re.fullmatch(r"[0-9a-f-]+", argv[1]) or not re.fullmatch(r"[a-z0-9-]+", argv[2]):
+            return 2
+        try:
+            reencrypt(argv[1], argv[2])
+        except (Refused, OSError) as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
+    if argv == ["finish-os-encrypt"]:
+        try:
+            print(json.dumps(finish_os_encrypt()))
+        except (Refused, OSError, ValueError) as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
+    if len(argv) < 1 or argv[0] not in commands or len(argv) - 1 != commands[argv[0]][0]:
+        print(__doc__, file=sys.stderr)
+        return 2
+
+    _, secrets, action = commands[argv[0]]
+    try:
+        arguments = [block_device(argv[1])] + argv[2:]
+        result = action(arguments, read_secrets(secrets))
+    except (Refused, OSError, KeyError, ValueError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+    sys.exit(main(sys.argv[1:]))

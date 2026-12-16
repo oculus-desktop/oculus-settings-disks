@@ -1,0 +1,414 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Oculus Desktop Project
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+/* One drive: its layout, volumes and health */
+public class Disks.DrivePage : Switchboard.SettingsPage {
+    public string drive_path { get; construct; }
+    public UDisksClient client { get; construct; }
+
+    private Actions actions;
+    private Gtk.Box content;
+    private PartitionBar bar;
+    private Gtk.Box sections;
+    private Gtk.Button eject_button;
+    private Gtk.Button erase_button;
+    private Home? home = null;
+    private int opal_state = 0;
+    private uint progress_source = 0;
+
+    public DrivePage (UDisksClient client, Drive drive) {
+        Object (
+            client: client,
+            drive_path: drive.path,
+            header: drive.is_loop ? _("Disk Images") : (drive.is_external ? _("Removable") : _("Internal")),
+            title: drive.name,
+            icon: new ThemedIcon (drive.icon_name),
+            show_end_title_buttons: true
+        );
+    }
+
+    construct {
+        actions = new Actions (client, this);
+        bar = new PartitionBar ();
+        sections = new Gtk.Box (VERTICAL, 24);
+        content = new Gtk.Box (VERTICAL, 24);
+        content.append (bar);
+        content.append (sections);
+        child = content;
+
+        eject_button = add_start_button (_("Eject"));
+        erase_button = add_button (_("Erase Drive…"));
+        eject_button.clicked.connect (() => {
+            unowned var drive = client.snapshot.drive (drive_path);
+            if (drive != null) {
+                actions.eject.begin (drive);
+            }
+        });
+        erase_button.clicked.connect (() => {
+            unowned var drive = client.snapshot.drive (drive_path);
+            if (drive != null) {
+                actions.erase_drive.begin (drive);
+            }
+        });
+        actions.notify["busy"].connect (() => {
+            content.sensitive = !actions.busy;
+            eject_button.sensitive = !actions.busy;
+        });
+
+        map.connect (() => load_extras.begin ());
+        update ();
+    }
+
+    /* Things that take a moment to find out, fetched when the page is first looked at */
+    private async void load_extras () {
+        unowned var drive = client.snapshot.drive (drive_path);
+        if (drive == null) {
+            return;
+        }
+
+        if (client.protection.drive_reason (drive) != null && !drive.is_loop) {
+            home = yield Home.load ();
+        }
+
+        if (!drive.is_external) {
+            opal_state = yield actions.opal_state (drive);
+        }
+
+        update ();
+    }
+
+    public static string volume_title (Volume volume) {
+        var content = volume.content ();
+        if (content.label != "") {
+            return content.label;
+        }
+
+        if (content.swap_active || content.fstype == "swap") {
+            return _("Swap");
+        }
+
+        if (content.mounted) {
+            return content.mount_points[0];
+        }
+
+        if (volume.locked) {
+            return _("Encrypted volume");
+        }
+
+        return content.fstype == "" ? _("Unformatted volume") : _("%s volume").printf (Filesystems.title (content.fstype));
+    }
+
+    public void update () {
+        unowned var drive = client.snapshot.drive (drive_path);
+        if (drive == null) {
+            return;
+        }
+
+        title = drive.name;
+        status = drive.media_available ? format_size (drive.size) : _("No card");
+        var reason = client.protection.drive_reason (drive);
+        var segments = Layout.segments (drive);
+        bar.update (segments, client.protection, drive.size);
+        bar.visible = segments.length > 0;
+
+        eject_button.visible = drive.is_external && reason == null && (drive.ejectable || drive.can_power_off);
+        erase_button.visible = drive.media_available && !drive.is_loop;
+        erase_button.sensitive = reason == null && drive.block != null && !drive.block.read_only;
+        erase_button.tooltip_text = reason;
+
+        while (sections.get_first_child () != null) {
+            sections.remove (sections.get_first_child ());
+        }
+
+        if (!drive.media_available) {
+            sections.append (new Gtk.Label (_("Insert a card to see what is on it")));
+            return;
+        }
+
+        var volumes = ListRow.section (
+            sections, _("Volumes"),
+            segments.length == 0 ? _("Nothing on this drive yet. Erase it to create partitions.") : ""
+        );
+        for (uint i = 0; i < segments.length; i++) {
+            var segment = segments[i];
+            volumes.append (segment.free ? free_row (drive, segment) : volume_row (drive, segment.volume));
+        }
+
+        if (home != null && reason != null) {
+            add_home_section ();
+        }
+
+        if (!drive.is_loop) {
+            add_health_section (drive);
+        }
+    }
+
+    private Gtk.Widget free_row (Drive drive, Layout.Segment segment) {
+        var row = new ListRow (_("Free space"), format_size (segment.size));
+        var button = new Gtk.Button.with_label (_("New Partition…"));
+        button.sensitive = drive.block != null && !drive.block.read_only;
+        button.clicked.connect (() => actions.add_partition.begin (drive, segment));
+        row.add_suffix (button);
+        return row;
+    }
+
+    private delegate void Activated ();
+
+    private static void menu_item (Menu menu, SimpleActionGroup group, string label, owned Activated activated) {
+        var name = "item%d".printf (menu.get_n_items ());
+        var action = new SimpleAction (name, null);
+        action.activate.connect (() => activated ());
+        group.add_action (action);
+        menu.append (label, "volume." + name);
+    }
+
+    private Gtk.Widget volume_row (Drive drive, Volume volume) {
+        var item = volume.content ();
+        var reason = client.protection.volume_reason (volume);
+
+        string[] details = { format_size (volume.size) };
+        if (volume.encrypted) {
+            details += volume.locked ? _("Encrypted, locked") : _("Encrypted");
+        }
+
+        if (item.fstype != "" && item.fstype != "crypto_LUKS") {
+            details += Filesystems.title (item.fstype);
+        }
+
+        if (item.mounted) {
+            details += _("Mounted at %s").printf (item.mount_points[0]);
+        }
+
+        if (volume.read_only) {
+            details += _("Read-only");
+        }
+
+        var row = new ListRow (volume_title (volume), string.joinv (" · ", details));
+
+        if (reason != null) {
+            row.add_suffix (new Gtk.Image.from_icon_name ("changes-prevent-symbolic") {
+                tooltip_text = reason
+            });
+        }
+
+        if (Helper.encryption_pending (volume.uuid)) {
+            add_encryption_progress (row, volume);
+        }
+
+        if (volume.locked) {
+            var unlock = new Gtk.Button.with_label (_("Unlock…"));
+            unlock.clicked.connect (() => actions.unlock.begin (volume));
+            row.add_suffix (unlock);
+        } else if (item.has_filesystem && reason == null) {
+            var mount = new Gtk.Button.with_label (item.mounted ? _("Unmount") : _("Mount"));
+            mount.clicked.connect (() => {
+                if (item.mounted) {
+                    actions.unmount.begin (volume);
+                } else {
+                    actions.mount.begin (volume);
+                }
+            });
+            row.add_suffix (mount);
+        }
+
+        var menu = new Menu ();
+        var group = new SimpleActionGroup ();
+        var writable = !volume.read_only && !volume.is_container;
+
+        if (item.has_filesystem && writable && reason == null) {
+            menu_item (menu, group, _("Rename…"), () => actions.rename.begin (volume));
+        }
+
+        Filesystems.ResizeMethod shrink, grow;
+        actions.resize_methods (volume, out shrink, out grow);
+        /* A volume the drive encrypts itself keeps the size it was made with */
+        var fixed_size = volume.encrypted && opal_state == 2;
+        if (!fixed_size && (shrink != NOT_SUPPORTED || grow != NOT_SUPPORTED)) {
+            menu_item (menu, group, _("Resize…"), () => actions.resize.begin (drive, volume));
+        }
+
+        if (volume.encrypted && volume.cleartext != null && reason == null) {
+            menu_item (menu, group, _("Lock"), () => actions.lock_volume.begin (volume));
+        }
+
+        if (volume.encrypted) {
+            menu_item (menu, group, _("Change Passphrase…"), () => actions.change_passphrase.begin (volume));
+        }
+
+        var encryptable = !volume.encrypted && writable && reason == null && !volume.swap_active
+            && item.fstype in new string[] { "btrfs", "ext4", "xfs", "exfat", "vfat", "ntfs" };
+        if (encryptable) {
+            menu_item (menu, group, _("Encrypt…"), () => actions.encrypt.begin (volume));
+        }
+
+        var system_volume = !volume.encrypted && "/sysroot" in item.mount_points
+            && item.fstype in new string[] { "btrfs", "ext4" };
+        if (system_volume) {
+            menu_item (menu, group, _("Encrypt…"), () => actions.encrypt_system.begin (volume));
+        }
+
+        if (writable && reason == null) {
+            menu_item (menu, group, _("Format…"), () => actions.format.begin (drive, volume));
+        }
+
+        if (writable && reason == null && volume.is_partition) {
+            menu_item (menu, group, _("Delete…"), () => actions.delete_partition.begin (drive, volume));
+        }
+
+        /* At startup: not for drives that come and go */
+        var startup = !drive.is_external && !drive.is_loop && reason == null;
+        var tpm = volume.encrypted && volume.version == "2" && Helper.has_tpm () && !drive.is_external && !drive.is_loop;
+        if (tpm) {
+            var on = volume.has_crypttab;
+            var label = on ? _("Don’t Unlock at Startup") : _("Unlock at Startup…");
+            if (reason != null) {
+                /* Whether the system volume is enrolled is only known to root */
+                menu_item (menu, group, _("Unlock at Startup…"), () => actions.set_tpm_unlock.begin (volume, true));
+                menu_item (menu, group, _("Ask for the Passphrase at Startup"), () => actions.set_tpm_unlock.begin (volume, false));
+            } else {
+                menu_item (menu, group, label, () => actions.set_tpm_unlock.begin (volume, !on));
+            }
+        }
+
+        if (startup && item.has_filesystem && item.uuid != "" && (!volume.encrypted || volume.has_crypttab)) {
+            var on = item.has_fstab;
+            menu_item (menu, group, on ? _("Don’t Mount at Startup") : _("Mount at Startup"), () => actions.set_startup_mount.begin (volume, !on));
+        }
+
+        if (menu.get_n_items () > 0) {
+            row.insert_action_group ("volume", group);
+            row.add_suffix (new Gtk.MenuButton () {
+                icon_name = "open-menu",
+                menu_model = menu,
+                has_frame = false,
+                tooltip_text = _("Volume actions")
+            });
+        }
+
+        return row;
+    }
+
+    private void add_encryption_progress (ListRow row, Volume volume) {
+        var fraction = Helper.encryption_progress (volume.uuid);
+        if (fraction >= 0) {
+            row.add_suffix (new Gtk.ProgressBar () {
+                fraction = fraction,
+                show_text = true,
+                tooltip_text = _("Encrypting")
+            });
+            if (progress_source == 0) {
+                progress_source = Timeout.add_seconds (2, () => {
+                    progress_source = 0;
+                    update ();
+                    return Source.REMOVE;
+                });
+            }
+        } else {
+            var resume = new Gtk.Button.with_label (_("Resume Encrypting…"));
+            resume.clicked.connect (() => actions.resume_encryption.begin (volume));
+            row.add_suffix (resume);
+        }
+    }
+
+    private void add_home_section () {
+        var list = ListRow.section (sections, _("Home Folder"));
+        var row = new ListRow (_("Size"), format_size (home.size), "user-home");
+        var button = new Gtk.Button.with_label (_("Change Size…"));
+        button.clicked.connect (() => {
+            actions.resize_home.begin (home, () => load_extras.begin ());
+        });
+        row.add_suffix (button);
+        list.append (row);
+    }
+
+    private void add_health_section (Drive drive) {
+        var list = ListRow.section (sections, _("Health"));
+        var health = drive.health;
+
+        if (opal_state > 0) {
+            var row = new ListRow (_("Self-encryption"), opal_state == 2 ? _("In use") : _("Supported"));
+            if (opal_state == 2 && client.protection.drive_reason (drive) == null) {
+                var reset = new Gtk.Button.with_label (_("Factory Reset…"));
+                reset.clicked.connect (() => actions.factory_reset.begin (drive));
+                row.add_suffix (reset);
+            }
+
+            list.append (row);
+        }
+
+        if (health.state == UNAVAILABLE) {
+            list.append (new ListRow (_("Health information is not available")));
+            return;
+        }
+
+        string[] details = {};
+        if (health.temperature_kelvin > 0) {
+            details += _("%.0f °C").printf (health.temperature_kelvin - 273.15);
+        }
+
+        if (health.power_on_seconds > 0) {
+            details += _("%s hours powered on").printf ((health.power_on_seconds / 3600).to_string ());
+        }
+
+        unowned string title;
+        unowned string icon_name;
+        switch (health.state) {
+            case FAILING:
+                title = _("Failing: back up your files now");
+                icon_name = "dialog-error";
+                break;
+            case WARNING:
+                title = _("Showing signs of wear: keep a backup");
+                icon_name = "dialog-warning";
+                break;
+            default:
+                title = _("Healthy");
+                icon_name = "security-high";
+                break;
+        }
+
+        var summary = new ListRow (title, string.joinv (" · ", details), icon_name);
+        var details_button = new Gtk.Button.with_label (_("Details…"));
+        details_button.clicked.connect (() => actions.health_details.begin (drive));
+        summary.add_suffix (details_button);
+        list.append (summary);
+
+        var test = new ListRow (_("Self-test"), selftest_text (health));
+        if (health.testing) {
+            var cancel = new Gtk.Button.with_label (_("Cancel"));
+            cancel.clicked.connect (() => actions.abort_selftest.begin (drive));
+            test.add_suffix (cancel);
+        } else {
+            var quick = new Gtk.Button.with_label (_("Short Test"));
+            quick.clicked.connect (() => actions.selftest.begin (drive, false));
+            var extended = new Gtk.Button.with_label (_("Extended Test"));
+            extended.clicked.connect (() => actions.selftest.begin (drive, true));
+            test.add_suffix (quick);
+            test.add_suffix (extended);
+        }
+
+        list.append (test);
+    }
+
+    private static string selftest_text (Health health) {
+        switch (health.selftest_status) {
+            case "inprogress":
+                return _("Running, %d%% left").printf (health.selftest_percent_remaining);
+            case "success":
+                return _("The last test passed");
+            case "aborted":
+            case "interrupted":
+            case "ctrl_reset":
+            case "ns_removed":
+            case "aborted_format":
+            case "aborted_sanitize":
+                return _("The last test did not finish");
+            case "":
+                return _("No test has been run");
+            default:
+                return _("The last test failed");
+        }
+    }
+}
