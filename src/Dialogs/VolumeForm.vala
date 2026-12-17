@@ -16,25 +16,37 @@ public class Disks.VolumeForm : Object {
     private FormDialog dialog;
     private bool hardware_possible;
 
-    public string fstype {
+    private string choice {
         get { return types[type_dropdown.selected]; }
     }
+
+    public string fstype {
+        get { return choice == "efi" ? "vfat" : choice; }
+    }
+
+    /* The GPT partition type to give it, or empty to follow the filesystem */
+    public string partition_type { get; private set; default = ""; }
 
     public string label {
         get { return name_entry.text; }
     }
 
     public string? passphrase {
-        get { return encrypt_check.active ? passphrase_entry.text : null; }
+        get { return encrypts ? passphrase_entry.text : null; }
     }
 
     /* Encrypt with the drive itself, which is the default wherever it can */
     public bool hardware {
-        get { return encrypt_check.active && hardware_possible && !software_check.active; }
+        get { return encrypts && hardware_possible && !software_check.active; }
     }
 
     public string admin_password {
         get { return admin_entry.text; }
+    }
+
+    /* The firmware reads an EFI partition itself, and swap is not offered encrypted */
+    private bool encrypts {
+        get { return encrypt_check.active && choice != "efi" && choice != "swap"; }
     }
 
     public VolumeForm (FormDialog dialog, UDisksClient client, Drive drive, bool hardware_possible) {
@@ -45,7 +57,12 @@ public class Disks.VolumeForm : Object {
         var preferred = Filesystems.default_for (drive);
         var selected = 0;
         foreach (unowned var type in Filesystems.CHOICES) {
-            if (client.can_format (type)) {
+            /* Only a GPT table can say that a partition is the EFI one */
+            if (type == "efi" && drive.table_type != "gpt") {
+                continue;
+            }
+
+            if (client.can_format (type == "efi" ? "vfat" : type)) {
                 if (type == preferred) {
                     selected = types.length;
                 }
@@ -86,7 +103,16 @@ public class Disks.VolumeForm : Object {
         dialog.add_widget (revealer);
 
         type_dropdown.notify["selected"].connect (() => {
-            name_entry.max_length = (int) Filesystems.label_limit (fstype);
+            name_entry.max_length = (int) Filesystems.label_limit (choice);
+            var plain = choice == "efi" || choice == "swap";
+            encrypt_check.visible = !plain;
+            revealer.visible = !plain;
+            if (drive.table_type == "gpt") {
+                partition_type = choice == "efi" ? Filesystems.EFI_PARTITION_TYPE
+                    : (choice == "swap" ? Filesystems.SWAP_PARTITION_TYPE : "");
+            }
+
+            validate ();
         });
         encrypt_check.toggled.connect (() => {
             revealer.reveal_child = encrypt_check.active;
@@ -103,7 +129,7 @@ public class Disks.VolumeForm : Object {
     }
 
     private void validate () {
-        dialog.can_accept = !encrypt_check.active || (
+        dialog.can_accept = !encrypts || (
             passphrase_entry.text != "" && passphrase_entry.text == confirm_entry.text
             && (!hardware || admin_entry.text != "")
         );

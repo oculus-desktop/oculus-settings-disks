@@ -6,7 +6,9 @@
 /* What the running system depends on. A protected volume is never unmounted, formatted or deleted. */
 public class Disks.Protection : Object {
     private const string[] SYSTEM_MOUNTS = {
-        "/", "/sysroot", "/var", "/etc", "/usr", "/boot", "/boot/efi", "/efi", "/home", "/var/home"
+        "/", "/sysroot", "/var", "/etc", "/usr", "/boot", "/boot/efi", "/efi", "/home", "/var/home",
+        /* The installation medium, which the live system still reads */
+        "/run/initramfs/live"
     };
     private const string EFI_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
     private const string BIOS_BOOT_TYPE = "21686148-6449-6e6f-744e-656564454649";

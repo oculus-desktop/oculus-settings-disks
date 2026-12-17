@@ -32,9 +32,15 @@ public class Disks.Plug : Switchboard.Plug {
     }
 
     public override void shown () {
+        if (view != null) {
+            view.shown ();
+        }
     }
 
     public override void hidden () {
+        if (view != null) {
+            view.hidden.begin ();
+        }
     }
 
     public override void search_callback (string location) {

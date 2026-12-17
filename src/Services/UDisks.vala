@@ -156,7 +156,7 @@ public class Disks.UDisksClient : Object {
     }
 
     private static Variant format_options (
-        string fstype, string label, string? passphrase, bool tear_down = false
+        string fstype, string label, string? passphrase, bool tear_down = false, bool update_type = true
     ) {
         var options = new VariantBuilder (VariantType.VARDICT);
         if (label != "") {
@@ -172,7 +172,7 @@ public class Disks.UDisksClient : Object {
             options.add ("{sv}", "encrypt.type", new Variant.string ("luks2"));
         }
 
-        options.add ("{sv}", "update-partition-type", new Variant.boolean (true));
+        options.add ("{sv}", "update-partition-type", new Variant.boolean (update_type));
         if (tear_down) {
             options.add ("{sv}", "tear-down", new Variant.boolean (true));
         }
@@ -207,11 +207,17 @@ public class Disks.UDisksClient : Object {
     }
 
     public async void create_partition (
-        Drive drive, uint64 offset, uint64 size, string fstype, string label, string? passphrase
+        Drive drive, uint64 offset, uint64 size, string fstype, string label, string? passphrase,
+        string partition_type = "", string name = ""
     ) throws Error {
         yield change (drive.block.path, "PartitionTable", "CreatePartitionAndFormat", new Variant (
-            "(ttss@a{sv}s@a{sv})", offset, size, "", "", no_options (), fstype, format_options (fstype, label, passphrase)
+            "(ttss@a{sv}s@a{sv})", offset, size, partition_type, name, no_options (), fstype,
+            format_options (fstype, label, passphrase, false, partition_type == "")
         ));
+    }
+
+    public async void set_partition_type (Volume volume, string type) throws Error {
+        yield change (volume.path, "Partition", "SetType", new Variant ("(s@a{sv})", type, no_options ()));
     }
 
     public async void delete_partition (Volume volume) throws Error {

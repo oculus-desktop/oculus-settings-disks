@@ -7,7 +7,11 @@
 namespace Disks.Filesystems {
     public const uint64 GIB = 1024 * 1024 * 1024;
 
-    public const string[] CHOICES = { "btrfs", "ext4", "exfat", "ntfs", "vfat" };
+    public const string[] CHOICES = { "btrfs", "ext4", "exfat", "ntfs", "vfat", "swap", "efi" };
+
+    /* "efi" is not a filesystem of its own: FAT32 in a partition of the type that firmware looks for */
+    public const string EFI_PARTITION_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+    public const string SWAP_PARTITION_TYPE = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
 
     /* libblockdev's resize flags, which UDisks.Manager.CanResize returns */
     public const uint64 OFFLINE_SHRINK = 1 << 1;
@@ -26,6 +30,7 @@ namespace Disks.Filesystems {
             case "ntfs": return "NTFS";
             case "vfat": return "FAT32";
             case "swap": return _("Swap");
+            case "efi": return _("EFI system partition");
             case "crypto_LUKS": return _("Encrypted");
             case "BitLocker": return "BitLocker";
             default: return fstype;
@@ -38,8 +43,10 @@ namespace Disks.Filesystems {
 
     public static uint label_limit (string fstype) {
         switch (fstype) {
+            case "efi":
             case "vfat": return 11;
             case "exfat": return 15;
+            case "swap": return 15;
             case "ext4": return 16;
             case "ntfs": return 128;
             default: return 255;

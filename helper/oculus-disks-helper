@@ -10,6 +10,7 @@ take several UDisks calls, so that each asks for a password once.
   encrypt DEVICE                 encrypt a volume, keeping its files    (stdin: passphrase)
   resume DEVICE                  carry on an interrupted encryption     (stdin: passphrase)
   delete DEVICE                  delete a partition and forget how it was mounted and unlocked
+  move DEVICE START             move a partition, with what is on it, to start at byte START
   format DEVICE FSTYPE LABEL     the same, then format it            (stdin: passphrase to encrypt with, or nothing)
   erase DISK TABLE               the same for a whole drive, then give it an empty "gpt" or "dos" table
   format-opal DEVICE FSTYPE LABEL   format with the drive's own encryption (stdin: passphrase, then admin password)
@@ -475,6 +476,81 @@ def delete(device, runner=run, disks=None):
     return {}
 
 
+def move_target(table, number, start):
+    """The new first sector of a partition moved to `start` bytes, if nothing else is in the way"""
+    if table.get("label") != "gpt":
+        raise Refused("Partitions can only be moved on a GPT drive")
+    sector = table.get("sectorsize", 512)
+    if start % MIB:
+        raise Refused("A partition has to start on a whole MiB")
+    first = start // sector
+    wanted = None
+    others = []
+    for partition in table["partitions"]:
+        if re.search(r"(?:p|[a-z])%d$" % number, partition["node"]):
+            wanted = partition
+        else:
+            others.append(partition)
+    if wanted is None:
+        raise Refused("The partition was not found on the disk")
+    end = first + wanted["size"]
+    if first < table["firstlba"] or end > table["lastlba"] + 1:
+        raise Refused("That is outside the drive")
+    if any(first < p["start"] + p["size"] and p["start"] < end for p in others):
+        raise Refused("Another partition is in the way")
+    if first == wanted["start"]:
+        raise Refused("The partition already starts there")
+    return first
+
+
+def set_ntfs_start(device, first):
+    """NTFS keeps where its partition starts in its boot sector and the copy of it, which Windows needs to start
+    from the volume"""
+    if first >= 1 << 32:
+        return
+    with open(device, "r+b") as volume:
+        boot = volume.read(48)
+        if len(boot) < 48 or boot[3:11] != b"NTFS    ":
+            return
+        # The copy is in the sector after the last one the filesystem counts
+        copy = struct.unpack_from("<Q", boot, 0x28)[0] * struct.unpack_from("<H", boot, 0x0B)[0]
+        for offset in {0, copy}:
+            volume.seek(offset)
+            if volume.read(11)[3:] == b"NTFS    ":
+                volume.seek(offset + 0x1C)
+                volume.write(struct.pack("<I", first))
+        volume.flush()
+        os.fsync(volume.fileno())
+
+
+def move(device, start, runner=run, mains=on_mains_power):
+    tree = refuse_system(device, runner)
+    if tree.get("type") != "part":
+        raise Refused("Only a partition can be moved")
+    if tree.get("ro"):
+        raise Refused("The volume is read-only")
+    if tree.get("children") or any(tree.get("mountpoints") or []):
+        raise Refused("Unmount and lock the volume first")
+    if not mains():
+        raise Refused("Plug in the charger first")
+    disk = "/dev/" + os.path.basename(tree["pkname"])
+    number = int(tree["partn"])
+    table = json.loads(runner(["sfdisk", "--json", disk]))["partitiontable"]
+    first = move_target(table, number, start)
+    # A unit of its own, so that closing Settings cannot stop it, and nothing shuts down or sleeps under it
+    runner([
+        "systemd-run", "--unit=oculus-disks-move", "--wait", "--pipe", "--collect", "--",
+        "systemd-inhibit", "--what=shutdown:sleep:handle-lid-switch", "--who=Disks",
+        "--why=Moving a partition",
+        "sfdisk", "--no-reread", "--no-tell-kernel", "--force", "--move-data", "-N", str(number), disk,
+    ], "%d,\n" % first)
+    runner(["partx", "--update", "--nr", str(number), disk])
+    if tree.get("fstype") == "ntfs":
+        set_ntfs_start(device, first)
+    runner(["udevadm", "trigger", "--settle", "--subsystem-match=block"])
+    return {}
+
+
 def format_volume(device, fstype, label, passphrase, runner=run, disks=None):
     if fstype not in ("btrfs", "ext4", "exfat", "ntfs", "vfat"):
         raise Refused("Unknown filesystem")
@@ -606,6 +682,7 @@ def main(argv):
         "tpm-enroll": (1, 1, lambda a, s: tpm_enroll(a[0], s[0])),
         "tpm-remove": (1, 0, lambda a, s: tpm_remove(a[0])),
         "delete": (1, 0, lambda a, s: delete(a[0])),
+        "move": (2, 0, lambda a, s: move(a[0], int(a[1]))),
         "format": (3, 1, lambda a, s: format_volume(a[0], a[1], a[2], s[0])),
         "erase": (2, 0, lambda a, s: erase(a[0], a[1])),
         "encrypt": (1, 1, lambda a, s: encrypt(a[0], s[0])),

@@ -46,6 +46,48 @@ void test_parser () {
     assert (home.mounted);
 }
 
+void test_live () {
+    assert (Live.command_line_is_live ("BOOT_IMAGE=/vmlinuz root=live:CDLABEL=OCULUS rd.live.image quiet\n"));
+    assert (!Live.command_line_is_live ("root=UUID=1234 rd.live.ram=1 ro"));
+}
+
+void test_proposal () {
+    var proposal = Proposal.whole_drive (64 * GIB);
+    assert (proposal.problem () == null);
+    assert_cmpuint (proposal.parts.length, CompareOperator.EQ, 3);
+    assert (proposal.offset_of (0) == 1024 * 1024);
+    assert (proposal.offset_of (1) == proposal.offset_of (0) + Proposal.EFI_SIZE);
+    assert (proposal.offset_of (2) + proposal.size_of (proposal.parts[2]) == 64 * GIB - 1024 * 1024);
+
+    proposal.add_data (40 * GIB);
+    assert (proposal.problem () != null);
+    proposal.parts[3].size = 2 * GIB;
+    assert (proposal.problem () == null);
+    proposal.move_up (3);
+    assert (proposal.parts[2].role == Proposal.Role.DATA);
+    assert (proposal.offset_of (3) == proposal.offset_of (2) + 2 * GIB);
+
+    assert (Proposal.whole_drive (29 * GIB).problem () != null);
+    assert (Proposal.whole_drive (30 * GIB).problem () == null);
+}
+
+void test_alongside () {
+    var windows = new Disks.Volume () { offset = GIB, size = 200 * GIB, fstype = "ntfs" };
+    var shrinking = new Alongside.Room () { shrink = windows, free_start = 201 * GIB, free = 10 * GIB, smallest = 120 * GIB };
+    var free = new Alongside.Room () { free_start = 300 * GIB, free = 35 * GIB };
+    var rooms = new GenericArray<Alongside.Room> ();
+    rooms.add (shrinking);
+    rooms.add (free);
+
+    assert (shrinking.maximum == 90 * GIB);
+    assert (Alongside.best (rooms, 32 * GIB) == free);
+    assert (Alongside.best (rooms, 60 * GIB) == shrinking);
+    assert (Alongside.best (rooms, 100 * GIB) == null);
+    assert (shrinking.shrunk_size (60 * GIB) == 150 * GIB);
+    assert (shrinking.proposal (60 * GIB).start == 151 * GIB);
+    assert (shrinking.shrunk_size (10 * GIB) == 200 * GIB);
+}
+
 void test_icons () {
     var drive = new Disks.Drive () { rotation_rate = 7200 };
     assert_cmpstr (drive.icon_name, CompareOperator.EQ, "drive-harddisk");
@@ -140,6 +182,9 @@ int main (string[] args) {
     /* Test.init gets only the program's name: the fixture directory is not one of its options */
     unowned string[] program = args[0:1];
     Test.init (ref program);
+    Test.add_func ("/model/proposal", test_proposal);
+    Test.add_func ("/model/alongside", test_alongside);
+    Test.add_func ("/model/live", test_live);
     Test.add_func ("/parser", test_parser);
     Test.add_func ("/icons", test_icons);
     Test.add_func ("/protection", test_protection);

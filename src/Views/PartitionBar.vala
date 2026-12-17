@@ -5,6 +5,9 @@
 
 /* The drive as a strip: one block per partition or gap, roughly to scale */
 public class Disks.PartitionBar : Gtk.Box {
+    /* How wide the whole strip would like to be */
+    public int natural_width = 2000;
+
     construct {
         orientation = HORIZONTAL;
         spacing = 2;
@@ -19,7 +22,7 @@ public class Disks.PartitionBar : Gtk.Box {
 
         for (uint i = 0; i < segments.length; i++) {
             var segment = segments[i];
-            var block = new Segment (total > 0 ? (double) segment.size / total : 1) {
+            var block = new Segment (total > 0 ? (double) segment.size / total : 1, natural_width) {
                 tooltip_text = "%s · %s".printf (
                     segment.free ? _("Free space") : DrivePage.volume_title (segment.volume),
                     format_size (segment.size)
@@ -40,8 +43,10 @@ public class Disks.PartitionBar : Gtk.Box {
     private class Segment : Gtk.Widget {
         public double fraction { get; construct; }
 
-        public Segment (double fraction) {
-            Object (fraction: fraction);
+        public int scale { get; construct; }
+
+        public Segment (double fraction, int scale) {
+            Object (fraction: fraction, scale: scale);
         }
 
         construct {
@@ -58,7 +63,7 @@ public class Disks.PartitionBar : Gtk.Box {
             minimum_baseline = natural_baseline = -1;
             if (orientation == HORIZONTAL) {
                 minimum = 6;
-                natural = 6 + (int) (fraction * 2000);
+                natural = 6 + (int) (fraction * scale);
             } else {
                 minimum = natural = 32;
             }

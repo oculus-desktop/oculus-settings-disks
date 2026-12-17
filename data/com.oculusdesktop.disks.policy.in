@@ -136,4 +136,16 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">erase</annotate>
   </action>
+  <action id="com.oculusdesktop.disks.move">
+    <description>Move a partition</description>
+    <message>Authentication is required to move a partition</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">move</annotate>
+  </action>
 </policyconfig>

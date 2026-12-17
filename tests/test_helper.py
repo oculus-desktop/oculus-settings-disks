@@ -152,6 +152,59 @@ class Jobs(unittest.TestCase):
         self.assertEqual(self.disks.changes, [])
 
 
+class Move(unittest.TestCase):
+    def table(self, label="gpt"):
+        return {"label": label, "sectorsize": 512, "firstlba": 2048, "lastlba": 4194270, "partitions": [
+            {"node": "/dev/sda1", "start": 4096, "size": 2048},
+            {"node": "/dev/sda2", "start": 10240, "size": 2048},
+        ]}
+
+    def test_target(self):
+        self.assertEqual(helper.move_target(self.table(), 1, 1 << 20), 2048)
+        # Over its own old place is what a small move does
+        self.assertEqual(helper.move_target(self.table(), 1, 3 << 20), 6144)
+
+    def test_refused(self):
+        for start in (2 << 20, 5 << 20, (1 << 20) + 512, 0, 3000 << 20):
+            with self.assertRaises(helper.Refused):
+                helper.move_target(self.table(), 1, start)
+        with self.assertRaises(helper.Refused):
+            helper.move_target(self.table("dos"), 1, 1 << 20)
+
+    def test_in_use_refused(self):
+        for extra in ({"mountpoints": ["/run/media/sam/x"]}, {"children": [volume(type="crypt")]},
+                      {"mountpoints": ["/var/home"]}):
+            runner = Runner(volume(**extra))
+            with self.assertRaises(helper.Refused):
+                helper.move("/dev/sda1", 1 << 20, runner, lambda: True)
+            self.assertEqual(runner.ran("systemd-run"), [])
+
+    def test_ntfs_start(self):
+        # 512-byte sectors, 3 of them in the filesystem: the copy of the boot sector is the fourth
+        boot = bytearray(512)
+        boot[3:11] = b"NTFS    "
+        boot[0x0B:0x0D] = (512).to_bytes(2, "little")
+        boot[0x28:0x30] = (3).to_bytes(8, "little")
+        with tempfile.NamedTemporaryFile() as image:
+            image.write(boot + bytes(1024) + boot)
+            image.flush()
+            helper.set_ntfs_start(image.name, 4096)
+            with open(image.name, "rb") as written:
+                data = written.read()
+        for offset in (0, 3 * 512):
+            self.assertEqual(data[offset + 0x1C:offset + 0x20], (4096).to_bytes(4, "little"))
+        with tempfile.NamedTemporaryFile() as other:
+            other.write(bytes(512))
+            other.flush()
+            helper.set_ntfs_start(other.name, 4096)
+            with open(other.name, "rb") as written:
+                self.assertEqual(written.read(), bytes(512))
+
+    def test_battery_refused(self):
+        with self.assertRaises(helper.Refused):
+            helper.move("/dev/sda1", 1 << 20, Runner(volume()), lambda: False)
+
+
 class Encrypt(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

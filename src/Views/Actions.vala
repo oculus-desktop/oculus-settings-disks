@@ -284,6 +284,10 @@ public class Disks.Actions : Object {
             yield release (volume);
             yield client.format (volume, form.fstype, form.label, form.passphrase);
         }
+
+        if (form.partition_type != "" && volume.is_partition) {
+            yield client.set_partition_type (volume, form.partition_type);
+        }
     }
 
     public async void erase_drive (Drive drive) {
@@ -309,6 +313,195 @@ public class Disks.Actions : Object {
                 yield finish_work ();
             }
         }
+    }
+
+    public async void default_layout (Drive drive) {
+        var proposal = yield LayoutDraft.edit (window (), client, drive);
+        if (proposal == null || !start_work ()) {
+            return;
+        }
+
+        try {
+            yield client.create_table (drive, "gpt");
+            yield client.reload ();
+            yield create_proposal (drive.path, proposal);
+        } catch (Error e) {
+            failed (_("Could not create the layout. The drive has been erased, and may hold some of the new partitions."), e);
+        }
+
+        yield finish_work ();
+    }
+
+    private async void create_proposal (string drive_path, Proposal proposal) throws Error {
+        for (uint i = 0; i < proposal.parts.length; i++) {
+            var part = proposal.parts[i];
+            unowned var drive = client.snapshot.drive (drive_path);
+            if (drive == null) {
+                throw new IOError.NOT_FOUND (_("The drive is gone"));
+            }
+
+            string label = "", type = "";
+            switch (part.role) {
+                case EFI:
+                    label = "EFI";
+                    type = Filesystems.EFI_PARTITION_TYPE;
+                    break;
+                case BOOT:
+                    label = "boot";
+                    break;
+                case ROOT:
+                    label = "oculus-root";
+                    break;
+                default:
+                    break;
+            }
+
+            yield client.create_partition (
+                drive, proposal.offset_of (i), proposal.size_of (part), part.fstype, label, null, type,
+                Proposal.partition_name (part.role)
+            );
+        }
+    }
+
+    /* Whether a Windows that was not shut down fully still counts on its volume staying as it is */
+    private static bool hibernated (string mount_point) {
+        var file = File.new_for_path (Path.build_filename (mount_point, "hiberfil.sys"));
+        try {
+            var stream = file.read ();
+            var header = new uint8[4];
+            stream.read (header);
+            return (header[0] | 0x20) == 'h' && (header[1] | 0x20) == 'i' && (header[2] | 0x20) == 'b';
+        } catch (Error e) {
+            return false;
+        }
+    }
+
+    /* Free space, and what could be made smaller to leave more of it */
+    private async GenericArray<Alongside.Room> find_rooms (Drive drive, StringBuilder notes) {
+        var rooms = new GenericArray<Alongside.Room> ();
+        var segments = Layout.segments (drive);
+        for (uint i = 0; i < segments.length; i++) {
+            var segment = segments[i];
+            if (segment.free) {
+                rooms.add (new Alongside.Room () { free_start = segment.offset, free = segment.size });
+                continue;
+            }
+
+            var volume = segment.volume;
+            if (volume.fstype == "BitLocker") {
+                notes.append (_("A Windows drive is protected by BitLocker. Turn BitLocker off in Windows to make it smaller.") + "\n");
+                continue;
+            }
+
+            if (volume.encrypted || volume.fstype == "LVM2_member" || volume.fstype == "xfs") {
+                notes.append (_("%s stays as it is: encrypted, LVM and XFS volumes cannot be made smaller here.")
+                    .printf (DrivePage.volume_title (volume)) + "\n");
+                continue;
+            }
+
+            /* Small ones are recovery and startup partitions, which are not worth touching */
+            if (!Alongside.can_shrink (volume.fstype) || volume.size < 8 * Proposal.GIB
+                || client.protection.volume_reason (volume) != null) {
+                continue;
+            }
+
+            Filesystems.ResizeMethod shrink, grow;
+            resize_methods (volume, out shrink, out grow);
+            if (shrink == NOT_SUPPORTED) {
+                continue;
+            }
+
+            try {
+                /* The used space decides how small it can get, and it is only known while mounted */
+                var mounted_here = !volume.mounted;
+                if (mounted_here) {
+                    yield client.mount (volume);
+                }
+
+                unowned var current = client.snapshot.volumes[volume.path];
+                var content = current != null ? current : volume;
+                uint64 used, total;
+                yield usage (content, out used, out total);
+                var asleep = volume.fstype == "ntfs" && hibernated (content.mount_points[0]);
+                if (mounted_here) {
+                    yield client.unmount (content);
+                }
+
+                if (asleep) {
+                    notes.append (_("Windows was not shut down fully. Turn off “fast startup”, then shut Windows down.") + "\n");
+                    continue;
+                }
+
+                var room = new Alongside.Room () {
+                    shrink = volume,
+                    smallest = Filesystems.minimum_size (used, total, false)
+                };
+                if (i + 1 < segments.length && segments[i + 1].free) {
+                    room.free_start = segments[i + 1].offset;
+                    room.free = segments[i + 1].size;
+                } else {
+                    room.free_start = volume.offset + volume.size;
+                }
+
+                rooms.add (room);
+            } catch (Error e) {
+                debug ("%s cannot be measured: %s", volume.device, e.message);
+                notes.append (_("%s could not be read, so it stays as it is. Shut its system down fully and try again.")
+                    .printf (DrivePage.volume_title (volume)) + "\n");
+            }
+        }
+
+        return rooms;
+    }
+
+    public async void install_alongside (Drive drive) {
+        if (!start_work ()) {
+            return;
+        }
+
+        var drive_path = drive.path;
+        var notes = new StringBuilder ();
+        var rooms = yield find_rooms (drive, notes);
+        uint64 wanted;
+        var room = yield LayoutDraft.share (window (), drive, rooms, notes.str.strip (), out wanted);
+        if (room != null) {
+            try {
+                var proposal = room.proposal (wanted);
+                if (room.shrink != null && wanted > room.free) {
+                    if (!Live.on_mains_power ()) {
+                        throw new IOError.FAILED (_("Plug in the charger first"));
+                    }
+
+                    var volume = room.shrink;
+                    Filesystems.ResizeMethod shrink, grow;
+                    resize_methods (volume, out shrink, out grow);
+                    /* First, so that a refusal leaves the drive as it was */
+                    yield client.resize (volume, room.shrunk_size (wanted), shrink, "");
+                    yield client.reload ();
+                    unowned var smaller = client.snapshot.volumes[volume.path];
+                    if (smaller == null) {
+                        throw new IOError.NOT_FOUND (_("The partition is gone"));
+                    }
+
+                    /* The partition may have been rounded up to what the disk can address */
+                    var start = (smaller.offset + smaller.size + Proposal.MIB - 1) / Proposal.MIB * Proposal.MIB;
+                    var end = proposal.start + proposal.length;
+                    proposal.start = start;
+                    proposal.length = end > start ? (end - start) / Proposal.MIB * Proposal.MIB : 0;
+                }
+
+                unowned var why = proposal.problem ();
+                if (why != null) {
+                    throw new IOError.FAILED (why);
+                }
+
+                yield create_proposal (drive_path, proposal);
+            } catch (Error e) {
+                failed (_("Could not make room for Oculus Desktop"), e);
+            }
+        }
+
+        yield finish_work ();
     }
 
     public async void add_partition (Drive drive, Layout.Segment segment) {
@@ -337,7 +530,9 @@ public class Disks.Actions : Object {
 
     private async void create_job (Drive drive, uint64 offset, uint64 size, VolumeForm form) throws Error {
         if (!form.hardware) {
-            yield client.create_partition (drive, offset, size, form.fstype, form.label, form.passphrase);
+            yield client.create_partition (
+                drive, offset, size, form.fstype, form.label, form.passphrase, form.partition_type
+            );
             return;
         }
 
@@ -452,26 +647,59 @@ public class Disks.Actions : Object {
             return;
         }
 
-        var maximum = grow == NOT_SUPPORTED ? volume.size : Layout.maximum_size (drive, volume);
+        var movable = can_move (drive, volume);
+        /* Where it could start at the earliest, and end at the latest */
+        var earliest = volume.offset;
+        var end = volume.offset + Layout.maximum_size (drive, volume);
+        var segments = Layout.segments (drive);
+        for (uint i = 1; movable && i < segments.length; i++) {
+            if (segments[i].volume == volume && segments[i - 1].free) {
+                earliest = segments[i - 1].offset;
+            }
+        }
+
+        var span = end - earliest;
+        var maximum = grow == NOT_SUPPORTED ? volume.size : (movable ? span : end - volume.offset);
         var minimum = volume.size;
         if (shrink != NOT_SUPPORTED) {
             var overhead = volume.size - volume.content ().size;
             minimum = uint64.min (volume.size, Filesystems.minimum_size (used, total, protected_volume) + overhead);
         }
 
-        var notes = _("The partition can only change at its end.");
-        if (shrink == OFFLINE_AFTER_UNMOUNT || grow == OFFLINE_AFTER_UNMOUNT) {
-            notes += " " + _("The volume will be unmounted while it is resized.");
+        var notes = movable
+            ? _("Changing the free space before it moves the partition and everything on it, which takes a while.")
+            : _("The partition can only change at its end.");
+        if (movable || shrink == OFFLINE_AFTER_UNMOUNT || grow == OFFLINE_AFTER_UNMOUNT) {
+            notes += " " + _("The volume will be unmounted while this is done.");
         }
 
         var dialog = new FormDialog (
-            window (), _("Resize %s").printf (volume.device), notes, "drive-harddisk", _("Resize"), false
+            window (), (movable ? _("Resize or move %s") : _("Resize %s")).printf (volume.device), notes,
+            "drive-harddisk", _("Apply"), false
         );
         var size = new Gtk.SpinButton.with_range ((double) minimum / GB, (double) maximum / GB, 1) {
             digits = 2,
             value = (double) volume.size / GB
         };
         dialog.add_field (_("Size (GB)"), size);
+        var initial_before = (double) (volume.offset - earliest) / GB;
+        var before = new Gtk.SpinButton.with_range (0, double.max (initial_before, (double) (span - minimum) / GB), 1) {
+            digits = 2,
+            value = initial_before
+        };
+        if (movable) {
+            dialog.add_field (_("Free space before (GB)"), before);
+            /* What one takes, the other cannot have */
+            before.value_changed.connect (() => {
+                var room = (double) span / GB - before.value;
+                size.adjustment.upper = grow == NOT_SUPPORTED ? double.min (room, (double) volume.size / GB) : room;
+                if (size.value > size.adjustment.upper) {
+                    size.value = size.adjustment.upper;
+                }
+            });
+        }
+
+        initial_before = before.value;
         var passphrase = new Gtk.PasswordEntry () { show_peek_icon = true };
         if (volume.encrypted) {
             dialog.add_field (_("Passphrase"), passphrase);
@@ -486,19 +714,82 @@ public class Disks.Actions : Object {
             target = maximum;
         }
 
-        if (target == volume.size || (target > volume.size && grow == NOT_SUPPORTED)) {
+        /* Untouched fields change nothing, though GB with two decimals is not exact */
+        if (Math.fabs (size.value - (double) volume.size / GB) < 0.005) {
+            target = volume.size;
+        }
+
+        var start = volume.offset;
+        if (movable && Math.fabs (before.value - initial_before) >= 0.005) {
+            start = (earliest + (uint64) (before.value * GB)) / Layout.MIB * Layout.MIB;
+        }
+
+        target = uint64.min (target, (end - start) / Layout.MIB * Layout.MIB);
+        if (target > volume.size && grow == NOT_SUPPORTED) {
+            target = volume.size;
+        }
+
+        if (target == volume.size && start == volume.offset) {
             return;
         }
 
-        var method = target < volume.size ? shrink : grow;
+        if (start != volume.offset && !(yield confirm (
+            _("Move %s?").printf (volume.device),
+            _("If moving is interrupted, by a power cut or a failing drive, the files on this volume are lost. Back up anything important first. A system that starts from this volume may no longer start."),
+            _("Move")
+        ))) {
+            return;
+        }
+
         if (start_work ()) {
             try {
-                yield client.resize (volume, target, method, passphrase.text);
+                yield resize_and_move (volume, target, start, shrink, grow, passphrase.text);
             } catch (Error e) {
-                failed (_("Could not resize the volume"), e);
+                failed (_("Could not change the volume"), e);
             }
 
             yield finish_work ();
+        }
+    }
+
+    public bool can_move (Drive drive, Volume volume) {
+        return drive.table_type == "gpt" && volume.is_partition && volume.cleartext == null
+            && !volume.read_only && !volume.content ().swap_active
+            && client.protection.volume_reason (volume) == null;
+    }
+
+    private async Volume reloaded (Volume volume) throws Error {
+        yield client.reload ();
+        unowned var current = client.snapshot.volumes[volume.path];
+        if (current == null) {
+            throw new IOError.NOT_FOUND (_("The partition is gone"));
+        }
+
+        return current;
+    }
+
+    /* Smaller before moving, so there is less to move; larger after, when the room is behind it */
+    private async void resize_and_move (
+        Volume volume, uint64 target, uint64 start, Filesystems.ResizeMethod shrink,
+        Filesystems.ResizeMethod grow, string passphrase
+    ) throws Error {
+        var current = volume;
+        if (target < current.size) {
+            yield client.resize (current, target, shrink, passphrase);
+            current = yield reloaded (current);
+        }
+
+        if (start != current.offset) {
+            if (current.mounted) {
+                yield client.unmount (current);
+            }
+
+            yield Helper.run ({ "move", current.device, start.to_string () });
+            current = yield reloaded (current);
+        }
+
+        if (target > current.size) {
+            yield client.resize (current, target, grow, passphrase);
         }
     }
 

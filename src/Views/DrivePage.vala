@@ -14,6 +14,8 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
     private Gtk.Box sections;
     private Gtk.Button eject_button;
     private Gtk.Button erase_button;
+    private Gtk.Button? layout_button = null;
+    private Gtk.Button? alongside_button = null;
     private Home? home = null;
     private int opal_state = 0;
     private uint progress_source = 0;
@@ -40,6 +42,24 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
 
         eject_button = add_start_button (_("Eject"));
         erase_button = add_button (_("Erase Drive…"));
+        /* Only where Oculus Desktop is being installed */
+        if (Live.active ()) {
+            layout_button = add_button (_("Use Default Layout…"));
+            alongside_button = add_button (_("Install Alongside…"));
+            layout_button.clicked.connect (() => {
+                unowned var drive = client.snapshot.drive (drive_path);
+                if (drive != null) {
+                    actions.default_layout.begin (drive);
+                }
+            });
+            alongside_button.clicked.connect (() => {
+                unowned var drive = client.snapshot.drive (drive_path);
+                if (drive != null) {
+                    actions.install_alongside.begin (drive);
+                }
+            });
+        }
+
         eject_button.clicked.connect (() => {
             unowned var drive = client.snapshot.drive (drive_path);
             if (drive != null) {
@@ -118,6 +138,14 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
         erase_button.sensitive = reason == null && drive.block != null && !drive.block.read_only;
         erase_button.tooltip_text = reason;
 
+        if (layout_button != null) {
+            layout_button.visible = erase_button.visible;
+            layout_button.sensitive = erase_button.sensitive;
+            /* MBR disks are left alone: Oculus Desktop needs a GPT one */
+            alongside_button.visible = drive.table_type == "gpt" && drive.partitions.length > 0;
+            alongside_button.sensitive = erase_button.sensitive;
+        }
+
         while (sections.get_first_child () != null) {
             sections.remove (sections.get_first_child ());
         }
@@ -136,7 +164,7 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
             volumes.append (segment.free ? free_row (drive, segment) : volume_row (drive, segment.volume));
         }
 
-        if (home != null && reason != null) {
+        if (home != null && reason != null && !Live.active ()) {
             add_home_section ();
         }
 
@@ -225,8 +253,9 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
         actions.resize_methods (volume, out shrink, out grow);
         /* A volume the drive encrypts itself keeps the size it was made with */
         var fixed_size = volume.encrypted && opal_state == 2;
-        if (!fixed_size && (shrink != NOT_SUPPORTED || grow != NOT_SUPPORTED)) {
-            menu_item (menu, group, _("Resize…"), () => actions.resize.begin (drive, volume));
+        var movable = actions.can_move (drive, volume);
+        if (!fixed_size && (movable || shrink != NOT_SUPPORTED || grow != NOT_SUPPORTED)) {
+            menu_item (menu, group, movable ? _("Resize or Move…") : _("Resize…"), () => actions.resize.begin (drive, volume));
         }
 
         if (volume.encrypted && volume.cleartext != null && reason == null) {
@@ -245,7 +274,7 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
 
         var system_volume = !volume.encrypted && "/sysroot" in item.mount_points
             && item.fstype in new string[] { "btrfs", "ext4" };
-        if (system_volume) {
+        if (system_volume && !Live.active ()) {
             menu_item (menu, group, _("Encrypt…"), () => actions.encrypt_system.begin (volume));
         }
 
@@ -258,8 +287,8 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
         }
 
         /* At startup: not for drives that come and go */
-        var startup = !drive.is_external && !drive.is_loop && reason == null;
-        var tpm = volume.encrypted && volume.version == "2" && Helper.has_tpm () && !drive.is_external && !drive.is_loop;
+        var startup = !drive.is_external && !drive.is_loop && reason == null && !Live.active ();
+        var tpm = volume.encrypted && volume.version == "2" && Helper.has_tpm () && !drive.is_external && !drive.is_loop && !Live.active ();
         if (tpm) {
             var on = volume.has_crypttab;
             var label = on ? _("Don’t Unlock at Startup") : _("Unlock at Startup…");

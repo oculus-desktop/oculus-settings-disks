@@ -36,8 +36,10 @@ model_sources = files(
     'src/Model/Filesystems.vala',
     'src/Model/HomeSize.vala',
     'src/Model/Layout.vala',
+    'src/Model/Live.vala',
     'src/Model/Objects.vala',
     'src/Model/Parser.vala',
+    'src/Model/Proposal.vala',
     'src/Model/Protection.vala',
 )
 
@@ -46,6 +48,7 @@ service_sources = files('src/Services/UDisks.vala')
 
 ui_sources = model_sources + service_sources + files(
     'src/Dialogs/FormDialog.vala',
+    'src/Dialogs/LayoutDraft.vala',
     'src/Dialogs/VolumeForm.vala',
     'src/Services/Helper.vala',
     'src/Services/Home.vala',
