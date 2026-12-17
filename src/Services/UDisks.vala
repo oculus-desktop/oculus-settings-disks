@@ -256,6 +256,11 @@ public class Disks.UDisksClient : Object {
 
         Error? problem = null;
         try {
+            /* resize2fs will not touch an unmounted filesystem that has been mounted since it was last checked */
+            if ((method == OFFLINE || method == OFFLINE_AFTER_UNMOUNT) && volume.content ().fstype.has_prefix ("ext")) {
+                yield change (volume.content ().path, "Filesystem", "Repair", options_only ());
+            }
+
             /* The outer layers are always at least as large as what is inside them */
             if (shrinking) {
                 yield resize_filesystem (volume, target - overhead);
