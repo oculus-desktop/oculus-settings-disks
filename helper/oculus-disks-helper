@@ -898,7 +898,7 @@ def factory_reset(device, psid, runner=run):
 
 # -- the space home folders take -------------------------------------------------------------------------------
 
-BTRFS_IOC_TREE_SEARCH = 0xD0009411
+BTRFS_IOC_TREE_SEARCH_V2 = 0xC0709411
 BTRFS_IOC_INO_LOOKUP = 0xD0009412
 ROOT_TREE = 1
 EXTENT_DATA_KEY = 108
@@ -908,30 +908,33 @@ SEARCH_HEADER = struct.Struct("=3Q2I")
 MAX = (1 << 64) - 1
 
 
-def tree_search(descriptor, tree, first, last):
-    """(key, data) for each item of a Btrfs tree from key `first` to `last`; a key is (object, type, offset)"""
+def tree_search(descriptor, tree, first, last, wanted):
+    """(key, data) for each item of type `wanted` in a Btrfs tree from key `first` to `last`; a key is (object, type,
+    offset). A big home has millions of items: they come a megabyte at a time, and others are only stepped over."""
+    header, size = SEARCH_HEADER.unpack_from, SEARCH_HEADER.size
+    buffer = bytearray(SEARCH_KEY.size + 8 + (1 << 20))
     key = first
     while key <= last:
-        buffer = bytearray(4096)
-        SEARCH_KEY.pack_into(buffer, 0, tree, key[0], last[0], key[2], last[2], 0, MAX, key[1], last[1], 4096,
+        SEARCH_KEY.pack_into(buffer, 0, tree, key[0], last[0], key[2], last[2], 0, MAX, key[1], last[1], MAX >> 32,
                              0, 0, 0, 0, 0)
-        fcntl.ioctl(descriptor, BTRFS_IOC_TREE_SEARCH, buffer, True)
+        struct.pack_into("=Q", buffer, SEARCH_KEY.size, 1 << 20)
+        fcntl.ioctl(descriptor, BTRFS_IOC_TREE_SEARCH_V2, buffer, True)
         count = SEARCH_KEY.unpack_from(buffer, 0)[9]
         if not count:
             return
-        position = SEARCH_KEY.size
+        position = SEARCH_KEY.size + 8
         for _ in range(count):
-            _, objectid, offset, kind, length = SEARCH_HEADER.unpack_from(buffer, position)
-            position += SEARCH_HEADER.size
-            found = (objectid, kind, offset)
-            yield found, bytes(buffer[position:position + length])
+            _, objectid, offset, kind, length = header(buffer, position)
+            position += size
+            if kind == wanted:
+                yield (objectid, kind, offset), buffer[position:position + length]
             position += length
-        if found[2] < MAX:
-            key = (found[0], found[1], found[2] + 1)
-        elif found[1] < 255:
-            key = (found[0], found[1] + 1, 0)
+        if offset < MAX:
+            key = (objectid, kind, offset + 1)
+        elif kind < 255:
+            key = (objectid, kind + 1, 0)
         else:
-            key = (found[0] + 1, 0, 0)
+            key = (objectid + 1, 0, 0)
 
 
 def add_extent(data, extents):
@@ -956,13 +959,11 @@ def subvolume_usage(path):
         extents, inline = {}, []
         while trees:
             tree = trees.pop()
-            for (_, kind, _), data in tree_search(descriptor, tree, (0, 0, 0), (MAX, 255, MAX)):
-                if kind == EXTENT_DATA_KEY:
-                    inline.append(add_extent(data, extents))
-            for (_, kind, child), _ in tree_search(descriptor, ROOT_TREE, (tree, ROOT_REF_KEY, 0),
-                                                   (tree, ROOT_REF_KEY, MAX)):
-                if kind == ROOT_REF_KEY:
-                    trees.append(child)
+            for _, data in tree_search(descriptor, tree, (0, 0, 0), (MAX, 255, MAX), EXTENT_DATA_KEY):
+                inline.append(add_extent(data, extents))
+            for (_, _, child), _ in tree_search(descriptor, ROOT_TREE, (tree, ROOT_REF_KEY, 0),
+                                                (tree, ROOT_REF_KEY, MAX), ROOT_REF_KEY):
+                trees.append(child)
         return tuple(map(sum, zip((0, 0), *inline, *extents.values())))
     finally:
         os.close(descriptor)

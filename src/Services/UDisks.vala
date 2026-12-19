@@ -29,7 +29,11 @@ public class Disks.UDisksClient : Object {
 
     public async void connect_bus () throws Error {
         connection = yield Bus.get (SYSTEM);
-        connection.signal_subscribe (NAME, null, null, null, null, DBusSignalFlags.NONE, () => queue_reload ());
+        /* Only what says something changed: any other signal would reload the page for nothing */
+        foreach (unowned var name in new string[] { "org.freedesktop.DBus.ObjectManager",
+                                                    "org.freedesktop.DBus.Properties" }) {
+            connection.signal_subscribe (NAME, name, null, null, null, DBusSignalFlags.NONE, () => queue_reload ());
+        }
 
         foreach (unowned var fstype in Filesystems.CHOICES) {
             try {

@@ -21,6 +21,8 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
     private int64 home_bytes = -1;
     private int64 home_uncompressed = -1;
     private bool other_homes = false;
+    private bool measuring = false;
+    private bool measuring_all = false;
     private Json.Array? all_homes = null;
     private int opal_state = 0;
     private uint progress_source = 0;
@@ -110,7 +112,8 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
 
         if (client.protection.drive_reason (drive) != null && !drive.is_loop) {
             home = yield Home.load ();
-            yield measure_home ();
+            /* Not waited for: a large home takes a while, and the rest of the page need not */
+            measure_home.begin ();
         }
 
         /* Looked up again: the drives are replaced whenever anything changes, which it may have during the waits */
@@ -191,7 +194,7 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
             volumes.append (segment.free ? free_row (drive, segment) : volume_row (drive, segment.volume));
         }
 
-        if ((home != null || home_bytes >= 0) && reason != null && !Live.active ()) {
+        if ((home != null || home_bytes >= 0 || measuring) && reason != null && !Live.active ()) {
             add_home_section ();
         }
 
@@ -374,6 +377,12 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
     }
 
     private async void measure_home () {
+        if (measuring) {
+            return;
+        }
+
+        measuring = true;
+        update ();
         try {
             var reply = yield Helper.run ({ "own-home-size" });
             other_homes = reply.get_boolean_member ("others");
@@ -383,6 +392,9 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
         } catch (Error e) {
             debug ("No home folder size: %s", e.message);
         }
+
+        measuring = false;
+        update ();
     }
 
     private static int64 member_or (Json.Object object, string name, int64 otherwise) {
@@ -398,11 +410,14 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
     private void add_home_section () {
         var list = ListRow.section (sections, all_homes == null ? _("Home Folder") : _("Home Folders"));
         if (all_homes == null) {
-            var row = new ListRow (
-                _("Size"), home != null ? format_size (home.size) : sizes (home_bytes, home_uncompressed), "user-home"
-            );
+            var size = home != null ? format_size (home.size)
+                : home_bytes < 0 ? _("Calculating…") : sizes (home_bytes, home_uncompressed);
+            var row = new ListRow (_("Size"), size, "user-home");
             if (home != null) {
                 row.add_suffix (change_size_button ());
+            } else if (home_bytes < 0) {
+                /* A large home takes a while: shown to be working, not broken */
+                row.add_suffix (new Gtk.Spinner () { spinning = true });
             }
 
             list.append (row);
@@ -438,30 +453,32 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
     private Gtk.Widget all_users_row () {
         var row = new ListRow (_("Other users"), _("An administrator can see the size of their home folders"),
                                "system-users");
-        var button = new Gtk.Button.with_label (_("Show All…"));
-        button.clicked.connect (() => {
-            button.sensitive = false;
-            button.label = _("Measuring…");
-            show_all_homes.begin (button);
-        });
+        /* The page may be rebuilt while the helper works, so this is drawn from what is known, not from the click */
+        var button = new Gtk.Button.with_label (measuring_all ? _("Calculating…") : _("Show All…"));
+        button.sensitive = !measuring_all;
+        button.clicked.connect (() => show_all_homes.begin ());
+        if (measuring_all) {
+            row.add_suffix (new Gtk.Spinner () { spinning = true });
+        }
+
         row.add_suffix (button);
         return row;
     }
 
-    private async void show_all_homes (Gtk.Button button) {
+    private async void show_all_homes () {
+        measuring_all = true;
+        update ();
         try {
             var reply = yield Helper.run ({ "home-sizes" });
             all_homes = reply.get_array_member ("homes");
-            update ();
-            return;
         } catch (IOError.CANCELLED e) {
             /* The password prompt was closed */
         } catch (Error e) {
             warning ("Could not measure the home folders: %s", e.message);
         }
 
-        button.label = _("Show All…");
-        button.sensitive = true;
+        measuring_all = false;
+        update ();
     }
 
     private void add_health_section (Drive drive) {
