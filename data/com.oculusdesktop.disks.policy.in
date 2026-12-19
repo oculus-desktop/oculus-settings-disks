@@ -160,4 +160,28 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">move</annotate>
   </action>
+  <action id="com.oculusdesktop.disks.own-home-size">
+    <description>See the size of your home folder</description>
+    <message>Authentication is required to measure your home folder</message>
+    <icon_name>user-home</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">own-home-size</annotate>
+  </action>
+  <action id="com.oculusdesktop.disks.home-sizes">
+    <description>See the size of every home folder</description>
+    <message>Authentication is required to measure other people’s home folders</message>
+    <icon_name>user-home</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">home-sizes</annotate>
+  </action>
 </policyconfig>

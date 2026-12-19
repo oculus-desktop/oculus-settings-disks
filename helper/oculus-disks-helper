@@ -28,6 +28,7 @@ trust what the page showed.
 import fcntl
 import json
 import os
+import pwd
 import re
 import secrets
 import stat
@@ -50,6 +51,7 @@ WORDS_DIR = "/usr/lib/oculus"
 WORDS_TOKEN = "oculus-recovery"
 SYSTEM_MOUNTS = ("/", "/sysroot", "/var", "/etc", "/usr", "/boot", "/boot/efi", "/efi", "/home", "/var/home")
 SYSTEM_PREFIXES = ("/var/home/", "/home/")
+HOMES_DIR = "/var/home"
 
 IOC_OPAL_GET_STATUS = 0x800870EC
 OPAL_FL_SUPPORTED = 0x1
@@ -894,6 +896,131 @@ def factory_reset(device, psid, runner=run):
     return {}
 
 
+# -- the space home folders take -------------------------------------------------------------------------------
+
+BTRFS_IOC_TREE_SEARCH = 0xD0009411
+BTRFS_IOC_INO_LOOKUP = 0xD0009412
+ROOT_TREE = 1
+EXTENT_DATA_KEY = 108
+ROOT_REF_KEY = 156
+SEARCH_KEY = struct.Struct("=7Q4I4Q")
+SEARCH_HEADER = struct.Struct("=3Q2I")
+MAX = (1 << 64) - 1
+
+
+def tree_search(descriptor, tree, first, last):
+    """(key, data) for each item of a Btrfs tree from key `first` to `last`; a key is (object, type, offset)"""
+    key = first
+    while key <= last:
+        buffer = bytearray(4096)
+        SEARCH_KEY.pack_into(buffer, 0, tree, key[0], last[0], key[2], last[2], 0, MAX, key[1], last[1], 4096,
+                             0, 0, 0, 0, 0)
+        fcntl.ioctl(descriptor, BTRFS_IOC_TREE_SEARCH, buffer, True)
+        count = SEARCH_KEY.unpack_from(buffer, 0)[9]
+        if not count:
+            return
+        position = SEARCH_KEY.size
+        for _ in range(count):
+            _, objectid, offset, kind, length = SEARCH_HEADER.unpack_from(buffer, position)
+            position += SEARCH_HEADER.size
+            found = (objectid, kind, offset)
+            yield found, bytes(buffer[position:position + length])
+            position += length
+        if found[2] < MAX:
+            key = (found[0], found[1], found[2] + 1)
+        elif found[1] < 255:
+            key = (found[0], found[1] + 1, 0)
+        else:
+            key = (found[0] + 1, 0, 0)
+
+
+def add_extent(data, extents):
+    """Notes one file extent item's (size on disk, size uncompressed); returns those of one kept inline in the tree"""
+    uncompressed = struct.unpack_from("<Q", data, 8)[0]
+    if data[20] == 0:
+        return len(data) - 21, uncompressed
+    address, length = struct.unpack_from("<2Q", data, 21)
+    if address:
+        extents[address] = (length, uncompressed)
+    return 0, 0
+
+
+def subvolume_usage(path):
+    """The data of a subvolume and those inside it, shared data counted once: (space on disk, size uncompressed)"""
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        arguments = bytearray(4096)
+        struct.pack_into("=2Q", arguments, 0, 0, 256)
+        fcntl.ioctl(descriptor, BTRFS_IOC_INO_LOOKUP, arguments, True)
+        trees = [struct.unpack_from("=Q", arguments, 0)[0]]
+        extents, inline = {}, []
+        while trees:
+            tree = trees.pop()
+            for (_, kind, _), data in tree_search(descriptor, tree, (0, 0, 0), (MAX, 255, MAX)):
+                if kind == EXTENT_DATA_KEY:
+                    inline.append(add_extent(data, extents))
+            for (_, kind, child), _ in tree_search(descriptor, ROOT_TREE, (tree, ROOT_REF_KEY, 0),
+                                                   (tree, ROOT_REF_KEY, MAX)):
+                if kind == ROOT_REF_KEY:
+                    trees.append(child)
+        return tuple(map(sum, zip((0, 0), *inline, *extents.values())))
+    finally:
+        os.close(descriptor)
+
+
+def home_usage(path, runner=run):
+    """(space on disk, size uncompressed or None where compression cannot be seen)"""
+    info = os.lstat(path)
+    if stat.S_ISREG(info.st_mode):
+        return info.st_blocks * 512, None  # A LUKS image
+    if info.st_ino == 256:
+        try:
+            return subvolume_usage(path)
+        except OSError:
+            pass  # Not Btrfs after all
+    return int(runner(["du", "-sxB1", path]).split()[0]), None
+
+
+def home_folders(homes=HOMES_DIR, user_of=pwd.getpwnam):
+    """{user: (path, real name)} for the home folders on this computer"""
+    found = {}
+    names = sorted(os.listdir(homes))
+    for entry in names:
+        path = os.path.join(homes, entry)
+        user, _, suffix = entry.rpartition(".")
+        managed = suffix in ("homedir", "home") and user
+        if not managed:
+            user = entry
+        # A homed home that is signed in also appears under the bare name: that is the same folder
+        if entry.startswith(".") or (not managed and (user + ".homedir" in names or user + ".home" in names)):
+            continue
+        try:
+            account = user_of(user)
+        except KeyError:
+            account = None
+        if not managed and (account is None or account.pw_uid < 1000 or os.path.islink(path)
+                            or not os.path.isdir(path)):
+            continue
+        found[user] = (path, (account.pw_gecos.split(",")[0] if account else "") or user)
+    return found
+
+
+def own_home_size(uid, homes=HOMES_DIR, user_of=pwd.getpwnam, user_by_id=pwd.getpwuid, measure=home_usage):
+    """The caller's own, which needs no password, and whether there are others to ask about"""
+    user = user_by_id(uid).pw_name
+    folders = home_folders(homes, user_of)
+    size, uncompressed = measure(folders[user][0]) if user in folders else (None, None)
+    return {"size": size, "uncompressed": uncompressed, "others": any(other != user for other in folders)}
+
+
+def home_sizes(homes=HOMES_DIR, user_of=pwd.getpwnam, measure=home_usage):
+    homes_found = []
+    for user, (path, name) in home_folders(homes, user_of).items():
+        size, uncompressed = measure(path)
+        homes_found.append({"user": user, "name": name, "size": size, "uncompressed": uncompressed})
+    return {"homes": homes_found}
+
+
 def read_secrets(count):
     lines = sys.stdin.read().split("\n")
     lines += [""] * count
@@ -932,6 +1059,15 @@ def main(argv):
         try:
             print(json.dumps(finish_os_encrypt()))
         except (Refused, OSError, ValueError) as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
+    if argv in (["own-home-size"], ["home-sizes"]):
+        try:
+            # pkexec says who asked; only that user's own folder is measured without an administrator
+            print(json.dumps(own_home_size(int(os.environ["PKEXEC_UID"])) if argv[0] == "own-home-size"
+                             else home_sizes()))
+        except (Refused, OSError, KeyError, ValueError) as error:
             print(error, file=sys.stderr)
             return 1
         return 0

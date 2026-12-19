@@ -10,8 +10,16 @@ namespace Disks.Helper {
 
     /* Set by the preview, so that trying the page never asks polkit anything */
     public bool disabled = false;
+    /* What the preview answers instead, by command */
+    public HashTable<string, string>? replies = null;
 
     public async Json.Object run (string[] arguments, string input = "") throws Error {
+        if (disabled && replies != null && replies.contains (arguments[0])) {
+            var canned = new Json.Parser ();
+            canned.load_from_data (replies[arguments[0]]);
+            return canned.get_root ().get_object ();
+        }
+
         if (disabled) {
             throw new IOError.NOT_SUPPORTED ("The helper is turned off");
         }

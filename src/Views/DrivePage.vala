@@ -17,6 +17,11 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
     private Gtk.Button? layout_button = null;
     private Gtk.Button? alongside_button = null;
     private Home? home = null;
+    /* Homes that are folders on the system volume, measured by the helper: the user's own, then everyone's */
+    private int64 home_bytes = -1;
+    private int64 home_uncompressed = -1;
+    private bool other_homes = false;
+    private Json.Array? all_homes = null;
     private int opal_state = 0;
     private uint progress_source = 0;
 
@@ -105,6 +110,13 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
 
         if (client.protection.drive_reason (drive) != null && !drive.is_loop) {
             home = yield Home.load ();
+            yield measure_home ();
+        }
+
+        /* Looked up again: the drives are replaced whenever anything changes, which it may have during the waits */
+        drive = client.snapshot.drive (drive_path);
+        if (drive == null) {
+            return;
         }
 
         if (!drive.is_external) {
@@ -179,7 +191,7 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
             volumes.append (segment.free ? free_row (drive, segment) : volume_row (drive, segment.volume));
         }
 
-        if (home != null && reason != null && !Live.active ()) {
+        if ((home != null || home_bytes >= 0) && reason != null && !Live.active ()) {
             add_home_section ();
         }
 
@@ -361,15 +373,95 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
         }
     }
 
+    private async void measure_home () {
+        try {
+            var reply = yield Helper.run ({ "own-home-size" });
+            other_homes = reply.get_boolean_member ("others");
+            /* An image's size is already known from homed */
+            home_bytes = home != null || reply.get_null_member ("size") ? -1 : reply.get_int_member ("size");
+            home_uncompressed = member_or (reply, "uncompressed", -1);
+        } catch (Error e) {
+            debug ("No home folder size: %s", e.message);
+        }
+    }
+
+    private static int64 member_or (Json.Object object, string name, int64 otherwise) {
+        return !object.has_member (name) || object.get_null_member (name) ? otherwise : object.get_int_member (name);
+    }
+
+    /* Both sizes, where the helper could tell them apart: an image's compression is inside its encryption */
+    private static string sizes (int64 on_disk, int64 uncompressed) {
+        return uncompressed < 0 ? format_size (on_disk)
+            : _("%s on disk · %s uncompressed").printf (format_size (on_disk), format_size (uncompressed));
+    }
+
     private void add_home_section () {
-        var list = ListRow.section (sections, _("Home Folder"));
-        var row = new ListRow (_("Size"), format_size (home.size), "user-home");
+        var list = ListRow.section (sections, all_homes == null ? _("Home Folder") : _("Home Folders"));
+        if (all_homes == null) {
+            var row = new ListRow (
+                _("Size"), home != null ? format_size (home.size) : sizes (home_bytes, home_uncompressed), "user-home"
+            );
+            if (home != null) {
+                row.add_suffix (change_size_button ());
+            }
+
+            list.append (row);
+            if (other_homes) {
+                list.append (all_users_row ());
+            }
+
+            return;
+        }
+
+        all_homes.foreach_element ((array, index, node) => {
+            var entry = node.get_object ();
+            var own = entry.get_string_member ("user") == Environment.get_user_name ();
+            var size = own && home != null ? format_size (home.size)
+                : sizes (entry.get_int_member ("size"), member_or (entry, "uncompressed", -1));
+            var row = new ListRow (entry.get_string_member ("name"), size, "user-home");
+            if (own && home != null) {
+                row.add_suffix (change_size_button ());
+            }
+
+            list.append (row);
+        });
+    }
+
+    private Gtk.Button change_size_button () {
         var button = new Gtk.Button.with_label (_("Change Size…"));
         button.clicked.connect (() => {
             actions.resize_home.begin (home, () => load_extras.begin ());
         });
+        return button;
+    }
+
+    private Gtk.Widget all_users_row () {
+        var row = new ListRow (_("Other users"), _("An administrator can see the size of their home folders"),
+                               "system-users");
+        var button = new Gtk.Button.with_label (_("Show All…"));
+        button.clicked.connect (() => {
+            button.sensitive = false;
+            button.label = _("Measuring…");
+            show_all_homes.begin (button);
+        });
         row.add_suffix (button);
-        list.append (row);
+        return row;
+    }
+
+    private async void show_all_homes (Gtk.Button button) {
+        try {
+            var reply = yield Helper.run ({ "home-sizes" });
+            all_homes = reply.get_array_member ("homes");
+            update ();
+            return;
+        } catch (IOError.CANCELLED e) {
+            /* The password prompt was closed */
+        } catch (Error e) {
+            warning ("Could not measure the home folders: %s", e.message);
+        }
+
+        button.label = _("Show All…");
+        button.sensitive = true;
     }
 
     private void add_health_section (Drive drive) {

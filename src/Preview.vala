@@ -9,6 +9,8 @@
  */
 int main (string[] args) {
     Disks.Helper.disabled = true;
+    Disks.Helper.replies = new HashTable<string, string> (str_hash, str_equal);
+    Disks.Helper.replies["own-home-size"] = "{\"size\": 214000000000, \"uncompressed\": 310500000000, \"others\": true}";
     var directory = args.length > 1 ? args[1] : null;
     var app = new Gtk.Application ("com.oculusdesktop.disks.preview", NON_UNIQUE);
     app.startup.connect (() => {

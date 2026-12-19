@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import struct
 import tempfile
 import unittest
 
@@ -14,6 +15,45 @@ helper = importlib.util.module_from_spec(importlib.util.spec_from_loader("helper
 loader.exec_module(helper)
 
 GIB = 1 << 30
+
+
+class Account:
+    def __init__(self, name, gecos="", uid=60000):
+        self.pw_name, self.pw_gecos, self.pw_uid = name, gecos, uid
+
+
+class Homes(unittest.TestCase):
+    def setUp(self):
+        self.homes = tempfile.TemporaryDirectory()
+        self.addCleanup(self.homes.cleanup)
+        for folder in ("sam.homedir", "sam", "lee", "lost+found", ".lee.migrating"):
+            os.mkdir(os.path.join(self.homes.name, folder))
+        open(os.path.join(self.homes.name, "kim.home"), "w").close()
+        self.accounts = {"sam": Account("sam", "Sam Lee,,,"), "kim": Account("kim"), "lee": Account("lee")}
+
+    def test_each_user_once_without_leftovers(self):
+        folders = helper.home_folders(self.homes.name, self.accounts.__getitem__)
+        self.assertEqual(sorted(folders), ["kim", "lee", "sam"])
+        self.assertEqual(folders["sam"], (os.path.join(self.homes.name, "sam.homedir"), "Sam Lee"))
+        self.assertEqual(folders["kim"][1], "kim")
+
+    def test_only_the_callers_own_is_measured(self):
+        measured = []
+        result = helper.own_home_size(1000, self.homes.name, self.accounts.__getitem__,
+                                      lambda uid: self.accounts["sam"], lambda path: measured.append(path) or (5, 9))
+        self.assertEqual(result, {"size": 5, "uncompressed": 9, "others": True})
+        self.assertEqual(measured, [os.path.join(self.homes.name, "sam.homedir")])
+
+    def test_a_compressed_extent_counts_once_at_its_size_on_disk(self):
+        def item(uncompressed, kind, rest):
+            return bytes(8) + struct.pack("<Q", uncompressed) + bytes(4) + bytes([kind]) + rest
+
+        extent = item(131072, 1, struct.pack("<4Q", 4096, 8192, 0, 131072))
+        extents = {}
+        self.assertEqual(helper.add_extent(extent, extents), (0, 0))
+        helper.add_extent(extent, extents)
+        self.assertEqual(extents, {4096: (8192, 131072)})
+        self.assertEqual(helper.add_extent(item(40, 0, b"hello"), extents), (5, 40))
 
 
 class Runner:
