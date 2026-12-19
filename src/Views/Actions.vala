@@ -11,6 +11,8 @@ public class Disks.Actions : Object {
     public weak Gtk.Widget parent { get; construct; }
     /* True while something is being changed, so the page takes no second request */
     public bool busy { get; private set; default = false; }
+    /* What is taking a while, for the page to say beside a spinner; empty when nothing is */
+    public string working { get; private set; default = ""; }
 
     /* Drive path to whether it can encrypt by itself (1) and already does (2) */
     private HashTable<string, int> opal = new HashTable<string, int> (str_hash, str_equal);
@@ -849,6 +851,129 @@ public class Disks.Actions : Object {
 
     private async void tpm_off_job (Volume volume) throws Error {
         yield Helper.run ({ "tpm-remove", volume.device });
+    }
+
+    public async void replace_recovery_key (Volume volume) {
+        if (!start_work ()) {
+            return;
+        }
+
+        try {
+            yield swap_recovery_key (volume);
+        } catch (IOError.CANCELLED e) {
+            // The password prompt was closed
+        } catch (Error e) {
+            failed (_("Could not replace the recovery key"), e);
+        }
+
+        working = "";
+        yield finish_work ();
+    }
+
+    /* The "recovery" commands share one permission, so the password is asked for once */
+    private async Json.Object recovery (string doing, string command, Volume volume, string input = "") throws Error {
+        working = doing;
+        try {
+            return yield Helper.run ({ "recovery", command, volume.device }, input);
+        } finally {
+            working = "";
+        }
+    }
+
+    private async void swap_recovery_key (Volume volume) throws Error {
+        var status = yield recovery (_("Checking the recovery key…"), "status", volume);
+        if (!status.get_boolean_member_with_default ("letters", false)) {
+            yield confirm (
+                _("Nothing to replace"),
+                status.get_boolean_member_with_default ("words", false)
+                    ? _("This volume’s recovery key is already made of words.")
+                    : _("This volume has no recovery key made of letters."),
+                _("OK")
+            );
+            return;
+        }
+
+        var adding = _("Adding the new key. This can take a minute…");
+        Json.Object reply;
+        try {
+            reply = yield recovery (adding, "add", volume, "\n");
+        } catch (IOError.CANCELLED e) {
+            return;
+        } catch (Error e) {
+            /* The security chip does not open this volume */
+            var current = yield ask_current_key (volume);
+            if (current == null) {
+                return;
+            }
+
+            reply = yield recovery (adding, "add", volume, current + "\n");
+        }
+
+        var typed = yield show_new_key (reply);
+        if (typed != null) {
+            yield recovery (_("Replacing the old key…"), "commit", volume, typed + "\n");
+        }
+    }
+
+    private async string? ask_current_key (Volume volume) {
+        var dialog = new FormDialog (
+            window (), _("Current recovery key of %s").printf (volume.device),
+            _("Needed once, to add the new one."), "dialog-password", _("Continue"), false
+        );
+        var entry = new Gtk.Entry () { activates_default = true };
+        dialog.add_field (_("Recovery key"), entry);
+        dialog.can_accept = false;
+        entry.changed.connect (() => dialog.can_accept = entry.text.strip () != "");
+        return (yield dialog.ask ()) ? entry.text.strip () : null;
+    }
+
+    /* The words that were asked for, once the person has typed them from their copy */
+    private async string? show_new_key (Json.Object reply) {
+        var dialog = new FormDialog (
+            window (), _("Your new recovery key"),
+            _("Write this down, in order, then type the words asked for below. Your old key stops working."),
+            "dialog-password", _("Replace Key"), false
+        );
+        var words = reply.get_array_member ("words");
+        var grid = new Gtk.Grid () { column_spacing = 18, row_spacing = 4 };
+        var rows = (words.get_length () + 3) / 4;
+        for (uint i = 0; i < words.get_length (); i++) {
+            var label = new Gtk.Label ("%u. %s".printf (i + 1, words.get_string_element (i))) { xalign = 0 };
+            grid.attach (label, (int) (i / rows), (int) (i % rows));
+        }
+
+        dialog.add_field (_("Recovery key"), grid);
+
+        Gtk.Entry[] entries = {};
+        var positions = reply.get_array_member ("confirm");
+        for (uint i = 0; i < positions.get_length (); i++) {
+            var entry = new Gtk.Entry () { activates_default = true };
+            dialog.add_field (_("Word %d").printf ((int) positions.get_int_element (i)), entry);
+            entries += entry;
+        }
+
+        dialog.can_accept = false;
+        foreach (var entry in entries) {
+            entry.changed.connect (() => {
+                var complete = true;
+                foreach (var other in entries) {
+                    complete = complete && other.text.strip () != "";
+                }
+
+                dialog.can_accept = complete;
+            });
+        }
+
+        if (!(yield dialog.ask ())) {
+            return null;
+        }
+
+        string[] typed = {};
+        foreach (var entry in entries) {
+            typed += entry.text.strip ();
+        }
+
+        return string.joinv (" ", typed);
     }
 
     public async void encrypt (Volume volume) {

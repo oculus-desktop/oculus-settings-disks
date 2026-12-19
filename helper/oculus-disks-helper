@@ -15,6 +15,10 @@ take several UDisks calls, so that each asks for a password once.
   erase DISK TABLE               the same for a whole drive, then give it an empty "gpt" or "dos" table
   format-opal DEVICE FSTYPE LABEL   format with the drive's own encryption (stdin: passphrase, then admin password)
   factory-reset DISK             wipe a self-encrypting drive           (stdin: PSID)
+  recovery-status DEVICE         print {"letters": …, "words": …} for a volume's recovery keys
+  recovery-add DEVICE            add a key of English words beside the letter one (stdin: current key, or empty)
+  recovery-commit DEVICE         retire the letter key (stdin: the three words asked for)
+  recovery status|add|commit DEVICE  the three above under one permission, which Settings keeps for a few minutes
   schedule-os-encrypt DEVICE     encrypt the system volume at the next start
   finish-os-encrypt              run at boot after that (by oculus-encrypt-finish.service)
 
@@ -25,6 +29,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import stat
 import struct
 import subprocess
@@ -38,6 +43,11 @@ HEADER_ROOM = 32 * MIB
 RUN_DIR = "/run/oculus-disks"
 # One file per volume whose encryption has not finished, so the page can offer to resume it after a restart
 PENDING_DIR = "/var/lib/oculus-disks/pending"
+# A word recovery key that has been added but not yet confirmed: its slot, so that it can be removed again
+SWAP_DIR = "/var/lib/oculus-disks/recovery"
+# The word list and its generator come with the OS (os-image), which the login screen's offer uses too
+WORDS_DIR = "/usr/lib/oculus"
+WORDS_TOKEN = "oculus-recovery"
 SYSTEM_MOUNTS = ("/", "/sysroot", "/var", "/etc", "/usr", "/boot", "/boot/efi", "/efi", "/home", "/var/home")
 SYSTEM_PREFIXES = ("/var/home/", "/home/")
 
@@ -52,7 +62,9 @@ class Refused(Exception):
 
 
 def run(argv, stdin=None):
-    result = subprocess.run(argv, input=stdin, capture_output=True, text=True)
+    # Never the helper's own input: cryptsetup reads a passphrase from anything that is not a terminal, and behind the
+    # login screen's socket it would wait for one forever
+    result = subprocess.run(argv, input=stdin or "", capture_output=True, text=True)
     if result.returncode != 0:
         lines = (result.stderr or result.stdout).strip().splitlines()
         raise Refused(lines[-1] if lines else "%s failed" % argv[0])
@@ -205,7 +217,8 @@ def continue_encryption(device, uuid, passphrase, runner=run, name=None):
     ])
 
 
-def reencrypt(uuid, name, command=None):
+def reencrypt(uuid, name, command=None, runner=run, cmdline="/proc/cmdline",
+              credential="/boot/oculus/encrypt.cred"):
     """Run by the unit above: encrypts the rest of the volume, keeping the latest progress where the page reads it"""
     key = os.path.join(RUN_DIR, uuid + ".key")
     progress = os.path.join(RUN_DIR, uuid + ".progress")
@@ -223,6 +236,8 @@ def reencrypt(uuid, name, command=None):
             raise Refused("Encryption stopped; it can be resumed")
         # Only now is there nothing left to resume
         os.unlink(os.path.join(PENDING_DIR, uuid))
+        if name == "oculus-root" and kernel_arguments(cmdline, "oculus.encrypt="):
+            finish_system_volume(uuid, key, runner, cmdline, credential)
     finally:
         if os.path.exists(key):
             os.unlink(key)
@@ -296,7 +311,7 @@ def keymap(path="/etc/vconsole.conf"):
     return None
 
 
-def schedule_os_encrypt(device, runner=run, mains=on_mains_power, layout=keymap):
+def schedule_os_encrypt(device, runner=run, mains=on_mains_power, layout=keymap, tpm_boot=None):
     """Asks for the system volume to be encrypted at the next start, which is where it can be."""
     system = runner(["findmnt", "--noheadings", "--nofsroot", "--output", "SOURCE", "/sysroot"]).strip()
     if os.path.realpath(system) != device:
@@ -319,32 +334,241 @@ def schedule_os_encrypt(device, runner=run, mains=on_mains_power, layout=keymap)
     if layout():
         # The passphrase is typed on the boot screen, which must use the same keyboard layout
         command.append("--append-if-missing=rd.vconsole.keymap=" + layout())
+    if tpm_boot:
+        # One change, so that there is never a start that has one of these without the other
+        command.append("--append=oculus.encrypt.tpm=" + tpm_boot)
     runner(command)
     return {}
 
 
-def finish_os_encrypt(runner=run, cmdline="/proc/cmdline", mapper="/dev/mapper/oculus-root"):
-    """Run at boot after the initramfs step: keeps the volume unlocking at every start and finishes encrypting it."""
+def remove_credential(path, runner=run):
+    """The sealed copy of the recovery key on /boot, needed only until the TPM is enrolled or nothing was done"""
+    if not os.path.exists(path):
+        return
+    remount = path.startswith("/boot/")
+    if remount:
+        runner(["mount", "-o", "remount,rw", "/boot"])
+    try:
+        os.unlink(path)
+    finally:
+        if remount:
+            runner(["mount", "-o", "remount,ro", "/boot"])
+
+
+# -- recovery keys -----------------------------------------------------------------------------------------------
+# systemd makes recovery keys of random letters. Ours are English words, as hard to guess and possible to type.
+# They are ordinary LUKS passphrases, marked with a token so that they can be told apart.
+
+def luks_metadata(device, runner=run):
+    return json.loads(runner(["cryptsetup", "luksDump", "--dump-json-metadata", device]))
+
+
+def token_slots(metadata, kind):
+    """{token id: [key slots]} for the tokens of one kind"""
+    return {number: token.get("keyslots", []) for number, token in metadata.get("tokens", {}).items()
+            if token.get("type") == kind}
+
+
+def mark_words(device, slot, runner=run):
+    runner(["cryptsetup", "token", "import", device], json.dumps({"type": WORDS_TOKEN, "keyslots": [str(slot)]}))
+
+
+def retire_letters(device, runner=run):
+    for number, slots in token_slots(luks_metadata(device, runner), "systemd-recovery").items():
+        for slot in slots:
+            runner(["cryptsetup", "luksKillSlot", "--batch-mode", device, slot])
+        runner(["cryptsetup", "token", "remove", "--token-id", number, device])
+
+
+def finish_interrupted_swap(device, runner=run):
+    """Retires the letter key if the power failed between marking a confirmed word key and doing that. Only then: a
+    letter key that someone added later, on purpose, is left alone."""
+    record, _ = swap_paths(device, runner)
+    if not os.path.exists(record):
+        return
+    with open(record) as handle:
+        slot = str(int(handle.read()))
+    marked = token_slots(luks_metadata(device, runner), WORDS_TOKEN).values()
+    if any(slot in slots for slots in marked):
+        retire_letters(device, runner)
+        os.unlink(record)
+
+
+def recovery_status(device, runner=run):
+    finish_interrupted_swap(device, runner)
+    metadata = luks_metadata(device, runner)
+    letters = bool(token_slots(metadata, "systemd-recovery"))
+    words = bool(token_slots(metadata, WORDS_TOKEN))
+    return {"letters": letters, "words": words}
+
+
+def recovery_words_module():
+    sys.path.insert(0, WORDS_DIR)
+    try:
+        import recovery_words
+    except ImportError as error:
+        raise Refused("This system cannot make word recovery keys") from error
+    finally:
+        sys.path.remove(WORDS_DIR)
+    return recovery_words
+
+
+def swap_paths(device, runner=run):
+    uuid = runner(["cryptsetup", "luksUUID", device]).strip()
+    return os.path.join(SWAP_DIR, uuid), os.path.join(RUN_DIR, uuid + ".newkey")
+
+
+def discard_unconfirmed(device, record, runner=run):
+    """Removes the slot of a word key that was shown and never confirmed. The old key was never touched."""
+    if not os.path.exists(record):
+        return
+    with open(record) as handle:
+        slot = str(int(handle.read()))
+    metadata = luks_metadata(device, runner)
+    marked = [s for slots in token_slots(metadata, WORDS_TOKEN).values() for s in slots]
+    if slot in metadata.get("keyslots", {}) and slot not in marked:
+        runner(["cryptsetup", "luksKillSlot", "--batch-mode", device, slot])
+    os.unlink(record)
+
+
+def recovery_add(device, current="", runner=run, generate=None):
+    """Adds a word key beside the letter key. Opening the volume for that takes the TPM, or the current key."""
+    record, pending = swap_paths(device, runner)
+    status = recovery_status(device, runner)
+    discard_unconfirmed(device, record, runner)
+    if not status["letters"]:
+        raise Refused("This volume has no letter recovery key to replace")
+    key = generate() if generate else recovery_words_module().generate()
+    used = luks_metadata(device, runner).get("keyslots", {})
+    slot = next(number for number in range(32) if str(number) not in used)
+
+    os.makedirs(SWAP_DIR, mode=0o700, exist_ok=True)
+    with open(record, "w") as handle:
+        handle.write(str(slot))
+        handle.flush()
+        os.fsync(handle.fileno())
+    command = ["cryptsetup", "luksAddKey", "--batch-mode", "--new-key-slot", str(slot)]
+    if current:
+        old = write_secret("recovery-current", current)
+        try:
+            runner(command + ["--key-file", old, device, "-"], key)
+        finally:
+            os.unlink(old)
+    else:
+        runner(command + ["--token-only", device, "-"], key)
+
+    os.makedirs(RUN_DIR, mode=0o755, exist_ok=True)
+    with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
+        handle.write(key)
+    words = key.split(" ")
+    ask = sorted(secrets.SystemRandom().sample(range(1, len(words) + 1), 3))
+    with open(pending + ".ask", "w") as handle:
+        json.dump(ask, handle)
+    return {"words": words, "confirm": ask}
+
+
+def recovery_commit(device, typed, runner=run):
+    """Once the person has shown that they kept it: checks the word key opens the volume, then retires the letters"""
+    record, pending = swap_paths(device, runner)
+    try:
+        with open(pending) as handle:
+            key = handle.read()
+        with open(pending + ".ask") as handle:
+            ask = json.load(handle)
+        with open(record) as handle:
+            slot = str(int(handle.read()))
+    except (OSError, ValueError) as error:
+        raise Refused("Start again to get a new key") from error
+    words = key.split(" ")
+    if typed.lower().split() != [words[position - 1] for position in ask]:
+        raise Refused("Those are not the words asked for")
+
+    runner(["cryptsetup", "open", "--test-passphrase", "--key-slot", slot, "--key-file", "-", device], key)
+    mark_words(device, slot, runner)
+    retire_letters(device, runner)
+    for path in (record, pending, pending + ".ask"):
+        os.unlink(path)
+    return {}
+
+
+# -- the system volume -------------------------------------------------------------------------------------------
+
+def kernel_arguments(cmdline, prefix):
     with open(cmdline) as handle:
-        arguments = [a for a in handle.read().split() if a.startswith("oculus.encrypt=")]
+        return [a for a in handle.read().split() if a.startswith(prefix)]
+
+
+def tpm_arguments(cmdline):
+    """Set by the login screen's offer when the TPM is to unlock the system volume without a passphrase"""
+    return kernel_arguments(cmdline, "oculus.encrypt.tpm=")
+
+
+def reencrypting(device, runner=run):
+    metadata = json.loads(runner(["cryptsetup", "luksDump", "--dump-json-metadata", device]))
+    requirements = metadata.get("config", {}).get("requirements", {}).get("mandatory", [])
+    return any("reencrypt" in requirement for requirement in requirements)
+
+
+def finish_system_volume(uuid, key_file, runner, cmdline, credential):
+    """Hands unlocking over from the initramfs step to systemd, now that the volume is fully encrypted. With the TPM
+    it is enrolled first: a key slot cannot be added while encrypting."""
+    tpm = tpm_arguments(cmdline)
+    if tpm:
+        # The key the login screen showed is the one there is now: mark it, so that it is known to be words
+        metadata = luks_metadata("/dev/disk/by-uuid/" + uuid, runner)
+        passphrases = [n for n, slot in metadata.get("keyslots", {}).items() if slot.get("type") == "luks2"]
+        if len(passphrases) == 1 and not token_slots(metadata, WORDS_TOKEN):
+            mark_words("/dev/disk/by-uuid/" + uuid, passphrases[0], runner)
+        runner(["systemd-cryptenroll", "--unlock-key-file=" + key_file, "--wipe-slot=tpm2", "--tpm2-device=auto",
+                "--tpm2-pcrs=7", "/dev/disk/by-uuid/" + uuid])
+    change = ["rpm-ostree", "kargs"]
+    change += ["--delete-if-present=" + a for a in kernel_arguments(cmdline, "oculus.encrypt")]
+    change.append("--append-if-missing=rd.luks.name=%s=oculus-root" % uuid)
+    if tpm:
+        change.append("--append-if-missing=rd.luks.options=%s=tpm2-device=auto" % uuid)
+    runner(change)
+    remove_credential(credential, runner)
+
+
+def finish_os_encrypt(runner=run, cmdline="/proc/cmdline", mapper="/dev/mapper/oculus-root",
+                      offer_skipped="/var/lib/oculus/encrypt-offer.skipped", credential="/boot/oculus/encrypt.cred"):
+    """Run at boot after the initramfs step: finishes encrypting the volume.
+
+    The initramfs step stays in charge of unlocking until the volume is fully encrypted (and, for the TPM, enrolled),
+    so a power cut at any point is resumed at the next start: it unseals the key, or asks for the passphrase.
+    """
+    arguments = kernel_arguments(cmdline, "oculus.encrypt=")
     if not arguments:
         return {}
     uuid = arguments[0].rsplit(":", 1)[1]
+    device = "/dev/disk/by-uuid/" + uuid
+    tpm = tpm_arguments(cmdline)
     change = ["rpm-ostree", "kargs", "--delete-if-present=" + arguments[0]]
+    change += ["--delete-if-present=" + argument for argument in tpm]
 
     failed = os.path.join(RUN_DIR, "root.failed")
     key = os.path.join(RUN_DIR, "root.key")
     if os.path.exists(failed) or not os.path.exists(mapper):
         # One attempt: the computer is as it was, and the page can be asked again
+        if os.path.exists(failed):
+            with open(failed) as handle:
+                # An empty passphrase at startup is the same answer as Skip on the login screen
+                if handle.read().strip() == "skipped" and os.path.isdir(os.path.dirname(offer_skipped)):
+                    open(offer_skipped, "w").close()
+        if tpm:
+            remove_credential(credential, runner)
         runner(change)
         return {"encrypted": False}
 
-    runner(change + ["--append-if-missing=rd.luks.name=%s=oculus-root" % uuid])
     if os.path.exists(key):
         with open(key) as handle:
             passphrase = handle.read()
+        if reencrypting(device, runner):
+            continue_encryption(device, uuid, passphrase, runner, "oculus-root")
+        else:
+            # Everything was encrypted, and then the computer stopped before unlocking was handed over
+            finish_system_volume(uuid, key, runner, cmdline, credential)
         os.unlink(key)
-        continue_encryption("/dev/disk/by-uuid/" + uuid, uuid, passphrase, runner, "oculus-root")
     return {"encrypted": True}
 
 
@@ -690,6 +914,9 @@ def main(argv):
         "format-opal": (3, 2, lambda a, s: format_opal(a[0], a[1], a[2], s[0], s[1])),
         "factory-reset": (1, 1, lambda a, s: factory_reset(a[0], s[0])),
         "schedule-os-encrypt": (1, 0, lambda a, s: schedule_os_encrypt(a[0])),
+        "recovery-status": (1, 0, lambda a, s: recovery_status(block_device(a[0]))),
+        "recovery-add": (1, 1, lambda a, s: recovery_add(block_device(a[0]), s[0])),
+        "recovery-commit": (1, 1, lambda a, s: recovery_commit(block_device(a[0]), s[0])),
     }
     if len(argv) == 3 and argv[0] == "reencrypt":
         # Only for the transient unit; there is no polkit action for it
@@ -708,6 +935,9 @@ def main(argv):
             print(error, file=sys.stderr)
             return 1
         return 0
+    if len(argv) > 1 and argv[0] == "recovery":
+        # One argv1 for polkit to match; it can only ever name a recovery-* command
+        argv = ["recovery-" + argv[1]] + argv[2:]
     if len(argv) < 1 or argv[0] not in commands or len(argv) - 1 != commands[argv[0]][0]:
         print(__doc__, file=sys.stderr)
         return 2

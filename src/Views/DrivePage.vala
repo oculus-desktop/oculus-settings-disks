@@ -38,7 +38,22 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
         content = new Gtk.Box (VERTICAL, 24);
         content.append (bar);
         content.append (sections);
-        child = content;
+        var spinner = new Gtk.Spinner () { spinning = true };
+        var working_label = new Gtk.Label ("") { wrap = true, xalign = 0 };
+        var working_box = new Gtk.Box (HORIZONTAL, 12) { halign = CENTER, visible = false };
+        working_box.append (spinner);
+        working_box.append (working_label);
+        var page = new Gtk.Box (VERTICAL, 24);
+        page.append (working_box);
+        page.append (content);
+        child = page;
+        actions.notify["working"].connect (() => {
+            working_label.label = actions.working;
+            working_box.visible = actions.working != "";
+            if (actions.working != "") {
+                announce (actions.working, Gtk.AccessibleAnnouncementPriority.MEDIUM);
+            }
+        });
 
         eject_button = add_start_button (_("Eject"));
         erase_button = add_button (_("Erase Drive…"));
@@ -284,6 +299,11 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
 
         if (writable && reason == null && volume.is_partition) {
             menu_item (menu, group, _("Delete…"), () => actions.delete_partition.begin (drive, volume));
+        }
+
+        /* Exchanging a recovery key of letters for one of words */
+        if (volume.encrypted && volume.version == "2" && !drive.is_external && !drive.is_loop && !Live.active ()) {
+            menu_item (menu, group, _("Replace Recovery Key…"), () => actions.replace_recovery_key.begin (volume));
         }
 
         /* At startup: not for drives that come and go */

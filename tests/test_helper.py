@@ -294,25 +294,209 @@ class SystemVolume(unittest.TestCase):
         self.assertEqual(helper.finish_os_encrypt(runner, self.cmdline, mapper="/nonexistent"), {"encrypted": False})
         self.assertEqual(runner.commands, [["rpm-ostree", "kargs", "--delete-if-present=oculus.encrypt=fs-uuid:luks-uuid"]])
 
-    def test_success_unlocks_at_every_start(self):
-        key = os.path.join(self.directory.name, "root.key")
-        with open(key, "w") as handle:
+    def test_passphrase_stays_with_the_boot_step_until_encrypted(self):
+        with open(os.path.join(self.directory.name, "root.key"), "w") as handle:
             handle.write("secret")
         runner = Runner(volume())
-        helper.finish_os_encrypt(runner, self.cmdline, mapper=self.cmdline)
-        self.assertIn("--append-if-missing=rd.luks.name=luks-uuid=oculus-root", runner.commands[0])
-        unit = runner.ran("systemd-run")[0]
-        self.assertIn("oculus-root", unit)
-        self.assertFalse(runner.ran("cryptsetup"))
+        helper.finish_os_encrypt(self.encrypting(runner, True), self.cmdline, mapper=self.cmdline)
+        self.assertIn("oculus-root", runner.ran("systemd-run")[0])
+        self.assertFalse(runner.ran("rpm-ostree"))
+
+        helper.reencrypt("luks-uuid", "oculus-root", ["true"], self.encrypting(runner, False), self.cmdline)
+        kargs = runner.ran("rpm-ostree")[0]
+        self.assertIn("--append-if-missing=rd.luks.name=luks-uuid=oculus-root", kargs)
+        self.assertIn("--delete-if-present=oculus.encrypt=fs-uuid:luks-uuid", kargs)
+        self.assertFalse(any("tpm2" in word for word in kargs))
+        self.assertFalse(runner.ran("systemd-cryptenroll"))
+
+    def tpm_boot(self, key=True):
+        with open(self.cmdline, "w") as handle:
+            handle.write("oculus.encrypt=fs-uuid:luks-uuid oculus.encrypt.tpm=boot-uuid\n")
+        credential = os.path.join(self.directory.name, "encrypt.cred")
+        open(credential, "w").close()
+        if key:
+            with open(os.path.join(self.directory.name, "root.key"), "w") as handle:
+                handle.write("some words")
+        return credential
+
+    def encrypting(self, runner, mid_way):
+        requirements = ["online-reencrypt-v2"] if mid_way else []
+
+        def checked(argv, stdin=None):
+            if argv[:2] == ["cryptsetup", "luksDump"]:
+                return json.dumps({"config": {"requirements": {"mandatory": requirements}}})
+            return runner(argv, stdin)
+        return checked
+
+    def test_tpm_waits_until_everything_is_encrypted(self):
+        credential = self.tpm_boot()
+        runner = Runner(volume())
+        helper.finish_os_encrypt(self.encrypting(runner, True), self.cmdline, mapper=self.cmdline,
+                                 credential=credential)
+        self.assertTrue(runner.ran("systemd-run"))
+        self.assertFalse(runner.ran("systemd-cryptenroll"))
+        self.assertFalse(runner.ran("rpm-ostree"))
+        self.assertTrue(os.path.exists(credential))
+
+        helper.reencrypt("luks-uuid", "oculus-root", ["true"], self.encrypting(runner, False), self.cmdline,
+                         credential)
+        self.assertIn("--tpm2-pcrs=7", runner.ran("systemd-cryptenroll")[0])
+        kargs = runner.ran("rpm-ostree")[0]
+        self.assertIn("--delete-if-present=oculus.encrypt.tpm=boot-uuid", kargs)
+        self.assertIn("--delete-if-present=oculus.encrypt=fs-uuid:luks-uuid", kargs)
+        self.assertIn("--append-if-missing=rd.luks.options=luks-uuid=tpm2-device=auto", kargs)
+        self.assertFalse(os.path.exists(credential))
+
+    def test_tpm_enrolls_at_boot_if_that_is_all_that_is_left(self):
+        credential = self.tpm_boot()
+        runner = Runner(volume())
+        helper.finish_os_encrypt(self.encrypting(runner, False), self.cmdline, mapper=self.cmdline,
+                                 credential=credential)
+        self.assertTrue(runner.ran("systemd-cryptenroll"))
+        self.assertFalse(runner.ran("systemd-run"))
+        self.assertFalse(os.path.exists(credential))
+
+    def test_tpm_failure_keeps_nothing_and_does_not_skip(self):
+        credential = self.tpm_boot(key=False)
+        skipped = os.path.join(self.directory.name, "skipped")
+        with open(os.path.join(self.directory.name, "root.failed"), "w") as handle:
+            handle.write("the security chip could not unseal the key")
+        helper.finish_os_encrypt(Runner(volume()), self.cmdline, mapper="/nonexistent", offer_skipped=skipped,
+                                 credential=credential)
+        self.assertFalse(os.path.exists(credential))
+        self.assertFalse(os.path.exists(skipped))
+
+    def test_empty_passphrase_counts_as_skip(self):
+        skipped = os.path.join(self.directory.name, "skipped")
+        with open(os.path.join(self.directory.name, "root.failed"), "w") as handle:
+            handle.write("skipped")
+        helper.finish_os_encrypt(Runner(volume()), self.cmdline, mapper="/nonexistent", offer_skipped=skipped)
+        self.assertTrue(os.path.exists(skipped))
+
+
+class Volume:
+    """A LUKS volume's slots and tokens, changed by the cryptsetup commands the helper runs"""
+
+    def __init__(self, fail=()):
+        self.slots = {"0": {"type": "luks2"}, "1": {"type": "luks2"}}
+        self.tokens = {"0": {"type": "systemd-tpm2", "keyslots": ["0"]},
+                       "1": {"type": "systemd-recovery", "keyslots": ["1"]}}
+        self.fail = fail
+        self.commands = []
+
+    def __call__(self, argv, stdin=None):
+        self.commands.append(argv)
+        action = argv[1]
+        if action in self.fail or any(word in self.fail for word in argv):
+            raise helper.Refused(action + " failed")
+        if action == "luksUUID":
+            return "abcd\n"
+        if action == "luksDump":
+            return json.dumps({"keyslots": self.slots, "tokens": self.tokens})
+        if action == "luksAddKey":
+            self.slots[argv[argv.index("--new-key-slot") + 1]] = {"type": "luks2"}
+        elif action == "luksKillSlot":
+            del self.slots[argv[-1]]
+        elif argv[1:3] == ["token", "import"]:
+            self.tokens["9"] = json.loads(stdin)
+        elif argv[1:3] == ["token", "remove"]:
+            del self.tokens[argv[argv.index("--token-id") + 1]]
+        return ""
+
+
+KEY = " ".join("word%c" % letter for letter in "abcdefghijklmnopqrst")
+
+
+class RecoveryKeys(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        helper.RUN_DIR = os.path.join(self.directory.name, "run")
+        helper.SWAP_DIR = os.path.join(self.directory.name, "swap")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def add(self, volume, current=""):
+        return helper.recovery_add("/dev/sda2", current, volume, generate=lambda: KEY)
+
+    def asked(self, reply):
+        return " ".join(reply["words"][position - 1] for position in reply["confirm"])
+
+    def test_old_key_stays_until_the_new_one_is_confirmed(self):
+        volume = Volume()
+        reply = self.add(volume)
+        self.assertEqual(sorted(volume.slots), ["0", "1", "2"])
+        with self.assertRaisesRegex(helper.Refused, "words asked for"):
+            helper.recovery_commit("/dev/sda2", "no no no", volume)
+        self.assertIn("1", volume.slots)
+
+        helper.recovery_commit("/dev/sda2", self.asked(reply).upper(), volume)
+        self.assertEqual(sorted(volume.slots), ["0", "2"])
+        self.assertEqual(helper.recovery_status("/dev/sda2", volume), {"letters": False, "words": True})
+        self.assertEqual(os.listdir(helper.SWAP_DIR), [])
+
+    def test_a_key_that_does_not_open_the_volume_changes_nothing(self):
+        volume = Volume(fail=["--test-passphrase"])
+        reply = self.add(volume)
+        with self.assertRaises(helper.Refused):
+            helper.recovery_commit("/dev/sda2", self.asked(reply), volume)
+        self.assertIn("1", volume.slots)
+
+    def test_an_unconfirmed_key_is_removed_next_time(self):
+        volume = Volume()
+        self.add(volume)
+        self.add(volume)
+        self.assertEqual(sorted(volume.slots), ["0", "1", "2"])
+
+    def test_without_the_tpm_the_current_key_is_needed(self):
+        volume = Volume(fail=["--token-only"])
+        with self.assertRaises(helper.Refused):
+            self.add(volume)
+        self.add(volume, current="letters")
+        self.assertIn("2", volume.slots)
+        self.assertFalse(os.path.exists(os.path.join(helper.RUN_DIR, "recovery-current.key")))
+
+    def test_power_lost_before_the_letters_went(self):
+        volume = Volume()
+        volume.slots["2"] = {"type": "luks2"}
+        volume.tokens["9"] = {"type": "oculus-recovery", "keyslots": ["2"]}
+        os.makedirs(helper.SWAP_DIR)
+        with open(os.path.join(helper.SWAP_DIR, "abcd"), "w") as handle:
+            handle.write("2")
+        self.assertEqual(helper.recovery_status("/dev/sda2", volume), {"letters": False, "words": True})
+        self.assertNotIn("1", volume.slots)
+
+    def test_a_letter_key_added_later_is_left_alone(self):
+        volume = Volume()
+        volume.slots["2"] = {"type": "luks2"}
+        volume.tokens["9"] = {"type": "oculus-recovery", "keyslots": ["2"]}
+        self.assertEqual(helper.recovery_status("/dev/sda2", volume), {"letters": True, "words": True})
+        self.assertIn("1", volume.slots)
 
 
 class Arguments(unittest.TestCase):
+    def test_commands_never_read_the_helpers_input(self):
+        reading, writing = os.pipe()
+        saved = os.dup(0)
+        os.dup2(reading, 0)
+        try:
+            # Would block on the open pipe if the command inherited it
+            self.assertEqual(helper.run(["timeout", "5", "cat"]), "")
+        finally:
+            os.dup2(saved, 0)
+            for descriptor in (saved, reading, writing):
+                os.close(descriptor)
+
     def test_only_block_devices(self):
         with self.assertRaises((helper.Refused, OSError)):
             helper.block_device("/etc/passwd")
 
     def test_unknown_command(self):
         self.assertEqual(helper.main(["rm", "-rf"]), 2)
+
+    def test_recovery_prefix_only_reaches_recovery_commands(self):
+        for argv in (["recovery"], ["recovery", "erase", "/dev/sda"], ["recovery", "../erase", "/dev/sda"]):
+            self.assertEqual(helper.main(argv), 2, argv)
 
 
 if __name__ == "__main__":
