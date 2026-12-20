@@ -378,14 +378,13 @@ class SystemVolume(unittest.TestCase):
         self.assertFalse(runner.ran("rpm-ostree"))
         self.assertTrue(os.path.exists(credential))
 
-        helper.reencrypt("luks-uuid", "oculus-root", ["true"], self.encrypting(runner, False), self.cmdline,
-                         credential)
+        helper.reencrypt("luks-uuid", "oculus-root", ["true"], self.encrypting(runner, False), self.cmdline)
         self.assertIn("--tpm2-pcrs=7", runner.ran("systemd-cryptenroll")[0])
         kargs = runner.ran("rpm-ostree")[0]
         self.assertIn("--delete-if-present=oculus.encrypt.tpm=boot-uuid", kargs)
         self.assertIn("--delete-if-present=oculus.encrypt=fs-uuid:luks-uuid", kargs)
         self.assertIn("--append-if-missing=rd.luks.options=luks-uuid=tpm2-device=auto", kargs)
-        self.assertFalse(os.path.exists(credential))
+        self.assertTrue(os.path.exists(credential))
 
     def test_tpm_enrolls_at_boot_if_that_is_all_that_is_left(self):
         credential = self.tpm_boot()
@@ -394,7 +393,20 @@ class SystemVolume(unittest.TestCase):
                                  credential=credential)
         self.assertTrue(runner.ran("systemd-cryptenroll"))
         self.assertFalse(runner.ran("systemd-run"))
+        # The new kernel arguments are not in use yet: starting with the old ones again must not need a key typed
+        self.assertTrue(os.path.exists(credential))
+
+        with open(self.cmdline, "w") as handle:
+            handle.write("rd.luks.name=luks-uuid=oculus-root rd.luks.options=luks-uuid=tpm2-device=auto\n")
+        helper.finish_os_encrypt(Runner(volume()), self.cmdline, credential=credential)
         self.assertFalse(os.path.exists(credential))
+
+    def test_the_sealed_key_stays_until_unlocking_has_been_handed_over(self):
+        credential = self.tpm_boot()
+        with open(self.cmdline, "w") as handle:
+            handle.write("root=UUID=fs-uuid\n")
+        helper.finish_os_encrypt(Runner(volume()), self.cmdline, credential=credential)
+        self.assertTrue(os.path.exists(credential))
 
     def test_tpm_failure_keeps_nothing_and_does_not_skip(self):
         credential = self.tpm_boot(key=False)

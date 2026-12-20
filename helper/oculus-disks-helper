@@ -219,8 +219,7 @@ def continue_encryption(device, uuid, passphrase, runner=run, name=None):
     ])
 
 
-def reencrypt(uuid, name, command=None, runner=run, cmdline="/proc/cmdline",
-              credential="/boot/oculus/encrypt.cred"):
+def reencrypt(uuid, name, command=None, runner=run, cmdline="/proc/cmdline"):
     """Run by the unit above: encrypts the rest of the volume, keeping the latest progress where the page reads it"""
     key = os.path.join(RUN_DIR, uuid + ".key")
     progress = os.path.join(RUN_DIR, uuid + ".progress")
@@ -239,7 +238,7 @@ def reencrypt(uuid, name, command=None, runner=run, cmdline="/proc/cmdline",
         # Only now is there nothing left to resume
         os.unlink(os.path.join(PENDING_DIR, uuid))
         if name == "oculus-root" and kernel_arguments(cmdline, "oculus.encrypt="):
-            finish_system_volume(uuid, key, runner, cmdline, credential)
+            finish_system_volume(uuid, key, runner, cmdline)
     finally:
         if os.path.exists(key):
             os.unlink(key)
@@ -511,7 +510,7 @@ def reencrypting(device, runner=run):
     return any("reencrypt" in requirement for requirement in requirements)
 
 
-def finish_system_volume(uuid, key_file, runner, cmdline, credential):
+def finish_system_volume(uuid, key_file, runner, cmdline):
     """Hands unlocking over from the initramfs step to systemd, now that the volume is fully encrypted. With the TPM
     it is enrolled first: a key slot cannot be added while encrypting."""
     tpm = tpm_arguments(cmdline)
@@ -529,7 +528,6 @@ def finish_system_volume(uuid, key_file, runner, cmdline, credential):
     if tpm:
         change.append("--append-if-missing=rd.luks.options=%s=tpm2-device=auto" % uuid)
     runner(change)
-    remove_credential(credential, runner)
 
 
 def finish_os_encrypt(runner=run, cmdline="/proc/cmdline", mapper="/dev/mapper/oculus-root",
@@ -538,9 +536,16 @@ def finish_os_encrypt(runner=run, cmdline="/proc/cmdline", mapper="/dev/mapper/o
 
     The initramfs step stays in charge of unlocking until the volume is fully encrypted (and, for the TPM, enrolled),
     so a power cut at any point is resumed at the next start: it unseals the key, or asks for the passphrase.
+
+    The sealed key outlives that hand-over: the new kernel arguments only apply to the next deployment, which may
+    never be booted (a power cut, or an update staged over it). Until they are, the initramfs step runs again and
+    needs the key, or it would have to ask for it.
     """
     arguments = kernel_arguments(cmdline, "oculus.encrypt=")
     if not arguments:
+        # Unlocked the normal way now, so the sealed copy has done its work
+        if kernel_arguments(cmdline, "rd.luks.name="):
+            remove_credential(credential, runner)
         return {}
     uuid = arguments[0].rsplit(":", 1)[1]
     device = "/dev/disk/by-uuid/" + uuid
@@ -569,7 +574,7 @@ def finish_os_encrypt(runner=run, cmdline="/proc/cmdline", mapper="/dev/mapper/o
             continue_encryption(device, uuid, passphrase, runner, "oculus-root")
         else:
             # Everything was encrypted, and then the computer stopped before unlocking was handed over
-            finish_system_volume(uuid, key, runner, cmdline, credential)
+            finish_system_volume(uuid, key, runner, cmdline)
         os.unlink(key)
     return {"encrypted": True}
 
