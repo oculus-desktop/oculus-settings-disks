@@ -175,6 +175,8 @@ namespace Disks.Parser {
         volume.version = block.text ("IdVersion");
         volume.label = block.text ("IdLabel");
         volume.uuid = block.text ("IdUUID");
+        volume.is_games_drive = volume.uuid != "" && !volume.uuid.contains ("/")
+            && FileUtils.test (Path.build_filename (Volume.GAMES_DIR, volume.uuid), FileTest.EXISTS);
         volume.backing_path = block.link ("CryptoBackingDevice");
         volume.has_fstab = block.has_configuration ("fstab");
         volume.has_crypttab = block.has_configuration ("crypttab");

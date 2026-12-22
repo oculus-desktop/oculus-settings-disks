@@ -341,6 +341,13 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
             menu_item (menu, group, on ? _("Don’t Mount at Startup") : _("Mount at Startup"), () => actions.set_startup_mount.begin (volume, !on));
         }
 
+        /* For game launchers (docs/adr/0025): anywhere it is mounted, and fine for other uses too */
+        if (item.has_filesystem && item.uuid != "" && reason == null && !Live.active () && !volume.swap_active
+            && (!volume.encrypted || volume.cleartext != null) && item.fstype != "swap") {
+            var on = item.is_games_drive;
+            menu_item (menu, group, on ? _("Don’t Use For Games") : _("Use For Games"), () => actions.set_games_drive.begin (volume, !on));
+        }
+
         if (menu.get_n_items () > 0) {
             row.insert_action_group ("volume", group);
             row.add_suffix (new Gtk.MenuButton () {

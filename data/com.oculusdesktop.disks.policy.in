@@ -40,6 +40,18 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">tpm-remove</annotate>
   </action>
+  <action id="com.oculusdesktop.disks.games-drive">
+    <description>Let game launchers use a volume</description>
+    <message>Authentication is required to let game launchers use a volume</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/oculus-disks-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">games-drive</annotate>
+  </action>
   <action id="com.oculusdesktop.disks.encrypt">
     <description>Encrypt a volume</description>
     <message>Authentication is required to encrypt a volume</message>

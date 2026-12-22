@@ -49,6 +49,12 @@ public class Disks.Volume : Object {
         get { return content ().mount_points.length > 0; }
     }
 
+    /* One file per filesystem UUID that the game launchers may use, wherever it is mounted (oculus-disks-helper games-drive) */
+    public const string GAMES_DIR = "/etc/oculus/game-drives.d";
+
+    /* Game launchers may use this filesystem wherever it is mounted */
+    public bool is_games_drive = false;
+
     /*
      * Whether UDisks has something to undo before the volume can go. Asking it to when there is
      * nothing costs an extra password prompt, for changing the system configuration.

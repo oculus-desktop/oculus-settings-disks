@@ -192,6 +192,56 @@ class Jobs(unittest.TestCase):
         self.assertEqual(self.disks.changes, [])
 
 
+class GamesDrive(unittest.TestCase):
+    UUID = "0a1b2c3d-4e5f-6789-abcd-ef0123456789"
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.flags = os.path.join(self.directory.name, "game-drives.d")
+
+    def flagged(self):
+        return sorted(os.listdir(self.flags)) if os.path.isdir(self.flags) else []
+
+    def test_flag_on_and_off_by_uuid_wherever_it_is_mounted(self):
+        runner = Runner(volume(fstype="exfat", uuid=self.UUID, mountpoints=["/run/media/sam/Data"]))
+        self.assertEqual(helper.games_drive("/dev/sda1", "on", runner, self.flags), {"uuid": self.UUID, "games": True})
+        self.assertEqual(self.flagged(), [self.UUID])
+        helper.games_drive("/dev/sda1", "off", runner, self.flags)
+        self.assertEqual(self.flagged(), [])
+
+    def test_off_when_it_was_never_on(self):
+        runner = Runner(volume(fstype="ext4", uuid=self.UUID))
+        helper.games_drive("/dev/sda1", "off", runner, self.flags)
+
+    def test_system_volumes_are_refused(self):
+        for mount in ("/", "/var/home/sam", "/boot", "[SWAP]"):
+            with self.assertRaises(helper.Refused):
+                helper.games_drive("/dev/sda1", "on", Runner(volume(uuid=self.UUID, mountpoints=[mount])), self.flags)
+        self.assertEqual(self.flagged(), [])
+
+    def test_nothing_without_a_filesystem_or_with_an_unsafe_uuid(self):
+        for node in (volume(fstype=None, uuid=self.UUID), volume(fstype="crypto_LUKS", uuid=self.UUID),
+                     volume(uuid=None), volume(uuid="../../etc/passwd"), volume(uuid="a/b")):
+            with self.assertRaises(helper.Refused):
+                helper.games_drive("/dev/sda1", "on", Runner(node), self.flags)
+        self.assertEqual(self.flagged(), [])
+
+    def test_only_on_or_off(self):
+        with self.assertRaises(helper.Refused):
+            helper.games_drive("/dev/sda1", "maybe", Runner(volume(uuid=self.UUID)), self.flags)
+
+    def test_deleting_forgets_the_flag(self):
+        helper.games_drive("/dev/sda1", "on", Runner(volume(uuid=self.UUID)), self.flags)
+        tree = volume(uuid=self.UUID)
+        helper.unflag_games(tree, self.flags)
+        self.assertEqual(self.flagged(), [])
+        helper.unflag_games(tree, self.flags)  # twice is fine
+
+    def test_games_drive_is_a_command_of_two_arguments(self):
+        self.assertEqual(helper.main(["games-drive", "/dev/null"]), 2)
+
+
 class Move(unittest.TestCase):
     def table(self, label="gpt"):
         return {"label": label, "sectorsize": 512, "firstlba": 2048, "lastlba": 4194270, "partitions": [

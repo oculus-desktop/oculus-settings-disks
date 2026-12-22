@@ -255,7 +255,8 @@ public class Disks.Actions : Object {
      * makes them all in one go. Without entries UDisks only asks once.
      */
     private static bool has_entries (Volume volume) {
-        return volume.has_crypttab || volume.content ().has_fstab;
+        /* The helper also forgets the volume's game-drive flag */
+        return volume.has_crypttab || volume.content ().has_fstab || volume.content ().is_games_drive;
     }
 
     /*
@@ -793,6 +794,41 @@ public class Disks.Actions : Object {
         if (target > current.size) {
             yield client.resize (current, target, grow, passphrase);
         }
+    }
+
+    /*
+     * "Use for games": game launchers may use the partition wherever it is mounted. A launcher can only see it once it is
+     * mounted, so a volume that is not gets mounted. A launcher that is already open has to be restarted.
+     */
+    public async void set_games_drive (Volume volume, bool enabled) {
+        if (!start_work ()) {
+            return;
+        }
+
+        try {
+            var content = volume.content ();
+            yield Helper.run ({ "games-drive", content.device, enabled ? "on" : "off" });
+            if (enabled && !content.mounted) {
+                yield client.mount (content);
+            }
+
+            if (enabled) {
+                var dialog = new Granite.MessageDialog.with_image_from_icon_name (
+                    _("Game launchers can use this volume"),
+                    _("Restart any game launcher that is open to see it. Anyone using this computer can create folders on it."),
+                    "dialog-information", CLOSE
+                ) { transient_for = window (), modal = true };
+                dialog.response.connect (() => dialog.destroy ());
+                dialog.present ();
+                dialog.get_widget_for_response (Gtk.ResponseType.CLOSE).grab_focus ();
+            }
+        } catch (IOError.CANCELLED e) {
+            /* The password prompt was closed */
+        } catch (Error e) {
+            failed (enabled ? _("Could not let game launchers use the volume") : _("Could not stop game launchers using the volume"), e);
+        }
+
+        yield finish_work ();
     }
 
     public async void set_startup_mount (Volume volume, bool enabled) {

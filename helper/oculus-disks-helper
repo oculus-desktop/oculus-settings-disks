@@ -19,6 +19,7 @@ take several UDisks calls, so that each asks for a password once.
   recovery-add DEVICE            add a key of English words beside the letter one (stdin: current key, or empty)
   recovery-commit DEVICE         retire the letter key (stdin: the three words asked for)
   recovery status|add|commit DEVICE  the three above under one permission, which Settings keeps for a few minutes
+  games-drive DEVICE on|off      let the game launchers use the volume, wherever it is mounted
   schedule-os-encrypt DEVICE     encrypt the system volume at the next start
   finish-os-encrypt              run at boot after that (by oculus-encrypt-finish.service)
 
@@ -52,6 +53,11 @@ WORDS_TOKEN = "oculus-recovery"
 SYSTEM_MOUNTS = ("/", "/sysroot", "/var", "/etc", "/usr", "/boot", "/boot/efi", "/efi", "/home", "/var/home")
 SYSTEM_PREFIXES = ("/var/home/", "/home/")
 HOMES_DIR = "/var/home"
+# One file per filesystem UUID the game launchers may use, wherever it is mounted: the patched `flatpak run`
+# (oculus-flatpak-game-drives.patch) reads this directory every time it starts a launcher
+GAMES_DIR = "/etc/oculus/game-drives.d"
+# Filesystems with owners: the root of a game drive is made like /tmp so that each user's launchers keep to their own folders
+OWNED_FILESYSTEMS = ("ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs")
 
 IOC_OPAL_GET_STATUS = 0x800870EC
 OPAL_FL_SUPPORTED = 0x1
@@ -697,9 +703,59 @@ def refuse_system(device, runner):
     return tree
 
 
+def games_uuid(value):
+    """A filesystem UUID that is safe as a file name, or None"""
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z-]{1,63}", value) else None
+
+
+def unflag_games(tree, directory=GAMES_DIR):
+    """Forgets the game-drive flag of every filesystem in a device's tree: what it was is about to be gone"""
+    for node in walk(tree):
+        uuid = games_uuid(node.get("uuid"))
+        if uuid:
+            try:
+                os.unlink(os.path.join(directory, uuid))
+            except FileNotFoundError:
+                pass
+
+
+def games_drive(device, switch, runner=run, directory=GAMES_DIR):
+    """Flags a volume for the game launchers, or takes the flag off. The volume is the filesystem itself, so for an
+    encrypted drive that is the unlocked volume. Where it is mounted does not matter."""
+    if switch not in ("on", "off"):
+        raise Refused("Games drive: on or off")
+    tree = refuse_system(device, runner)
+    uuid = games_uuid(tree.get("uuid"))
+    if tree.get("fstype") in (None, "", "crypto_LUKS", "swap") or uuid is None:
+        raise Refused("Only a volume with a filesystem can be used for games")
+    flag = os.path.join(directory, uuid)
+    if switch == "off":
+        try:
+            os.unlink(flag)
+        except FileNotFoundError:
+            pass
+        return {"uuid": uuid, "games": False}
+    os.makedirs(directory, mode=0o755, exist_ok=True)
+    temporary = flag + ".new"
+    with open(temporary, "w") as handle:
+        handle.write("%s\n" % uuid)
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, flag)
+    if tree.get("fstype") in OWNED_FILESYSTEMS:
+        for mount in [m for m in tree.get("mountpoints") or [] if m]:
+            try:
+                os.chown(mount, 0, 0)
+                os.chmod(mount, 0o1777)
+            except OSError:
+                pass  # read-only, or not ours to change: the flag still stands
+    return {"uuid": uuid, "games": True}
+
+
 def delete(device, runner=run, disks=None):
-    if refuse_system(device, runner).get("type") != "part":
+    tree = refuse_system(device, runner)
+    if tree.get("type") != "part":
         raise Refused("Only a partition can be deleted")
+    unflag_games(tree)
     disks = disks or UDisks()
     path = disks.resolve(device)
     release(disks, path)
@@ -785,7 +841,7 @@ def move(device, start, runner=run, mains=on_mains_power):
 def format_volume(device, fstype, label, passphrase, runner=run, disks=None):
     if fstype not in ("btrfs", "ext4", "exfat", "ntfs", "vfat"):
         raise Refused("Unknown filesystem")
-    refuse_system(device, runner)
+    unflag_games(refuse_system(device, runner))
     disks = disks or UDisks()
     path = disks.resolve(device)
     release(disks, path)
@@ -808,6 +864,7 @@ def erase(device, table, runner=run, disks=None):
     tree = refuse_system(device, runner)
     if tree.get("type") != "disk":
         raise Refused("Only a whole drive can be erased")
+    unflag_games(tree)
     disks = disks or UDisks()
     for node in walk(tree):
         # What is inside an unlocked volume goes with the volume
@@ -1046,6 +1103,7 @@ def main(argv):
         "resume": (1, 1, lambda a, s: resume(a[0], s[0])),
         "format-opal": (3, 2, lambda a, s: format_opal(a[0], a[1], a[2], s[0], s[1])),
         "factory-reset": (1, 1, lambda a, s: factory_reset(a[0], s[0])),
+        "games-drive": (2, 0, lambda a, s: games_drive(a[0], a[1])),
         "schedule-os-encrypt": (1, 0, lambda a, s: schedule_os_encrypt(a[0])),
         "recovery-status": (1, 0, lambda a, s: recovery_status(block_device(a[0]))),
         "recovery-add": (1, 1, lambda a, s: recovery_add(block_device(a[0]), s[0])),
