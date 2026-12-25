@@ -103,7 +103,7 @@ Gtk.Stack stack_of (DisksView view) {
 
 DrivePage page (DisksView view, string drive) {
     var child = stack_of (view).get_child_by_name (UDISKS_ROOT + "/drives/" + drive);
-    assert (child != null);
+    assert_nonnull (child);
     return (DrivePage) child;
 }
 
@@ -123,27 +123,29 @@ void test_drives () {
     var view = open_view (window);
 
     /* The home's disk image belongs to the system drive, so it has no page of its own */
-    assert (stack_of (view).get_child_by_name (UDISKS_ROOT + "/drives/system") != null);
-    assert (all (stack_of (view), typeof (DrivePage)).length == 4);
+    assert_nonnull (stack_of (view).get_child_by_name (UDISKS_ROOT + "/drives/system"));
+    assert_cmpint (all (stack_of (view), typeof (DrivePage)).length, CompareOperator.EQ, 4);
 
     var system = page (view, "system");
-    assert (system.title == "Samsung SSD 990 PRO");
-    assert (says (system, "oculus-root"));
+    assert_cmpstr (system.title, CompareOperator.EQ, "Samsung SSD 990 PRO");
+    assert_true (says (system, "oculus-root"));
     /* The running system's drive cannot be erased, and its volume cannot be unmounted */
     var erase = button (system, "Erase Drive…");
-    assert (erase != null && !erase.sensitive && erase.tooltip_text != null);
-    assert (button (system, "Unmount") == null);
+    assert_nonnull (erase);
+    assert_false (erase.sensitive);
+    assert_nonnull (erase.tooltip_text);
+    assert_null (button (system, "Unmount"));
 
     var data = page (view, "data");
-    assert (button (data, "Erase Drive…").sensitive);
-    assert (says (data, "Games"));
-    assert (says (data, "Free space"));
-    assert (button (data, "Unlock…") != null);
+    assert_true (button (data, "Erase Drive…").sensitive);
+    assert_true (says (data, "Games"));
+    assert_true (says (data, "Free space"));
+    assert_nonnull (button (data, "Unlock…"));
 
-    assert (says (page (view, "reader"), "Insert a card to see what is on it"));
+    assert_true (says (page (view, "reader"), "Insert a card to see what is on it"));
 
-    assert (view.show_drive (2));
-    assert (!view.show_drive (9));
+    assert_true (view.show_drive (2));
+    assert_false (view.show_drive (9));
     window.destroy ();
 }
 
@@ -162,27 +164,35 @@ void test_mount_and_unmount () {
     calls_lock.lock ();
     var made = string.joinv (",", calls.data);
     calls_lock.unlock ();
-    assert (made == "Filesystem.Mount %ssdb,Filesystem.Unmount %ssda1".printf (BLOCK_PATHS, BLOCK_PATHS));
+    assert_cmpstr (made, CompareOperator.EQ, "Filesystem.Mount %ssdb,Filesystem.Unmount %ssda1".printf (BLOCK_PATHS, BLOCK_PATHS));
     window.destroy ();
 }
+
+/* Never released: its watcher ends the daemon with this process */
+TestDBus bus_daemon;
 
 int main (string[] args) {
     unowned string[] program = args[0:1];
     var fixtures = args[1];
     Test.init (ref program);
     Log.set_always_fatal (LogLevelFlags.LEVEL_ERROR | LogLevelFlags.LEVEL_CRITICAL);
-    if (!Gtk.init_check ()) {
+    if (Environment.find_program_in_path ("dbus-daemon") == null) {
         return 77;
     }
 
-    /* Not GTestDBus: the watcher it forks hangs in Mesa's exit handlers once GTK is up */
-    Subprocess bus;
-    string address;
-    try {
-        bus = new Subprocess.newv ({ "dbus-daemon", "--session", "--nofork", "--print-address" },
-                                   SubprocessFlags.STDOUT_PIPE);
-        address = new DataInputStream (bus.get_stdout_pipe ()).read_line ();
-    } catch (Error e) {
+    /* The bus starts before GTK, as GTestDBus's watcher must not inherit its drivers; it clears the display */
+    var display = Environment.get_variable ("DISPLAY");
+    var wayland = Environment.get_variable ("WAYLAND_DISPLAY");
+    bus_daemon = new TestDBus (TestDBusFlags.NONE);
+    bus_daemon.up ();
+    if (display != null) {
+        Environment.set_variable ("DISPLAY", display, true);
+    }
+    if (wayland != null) {
+        Environment.set_variable ("WAYLAND_DISPLAY", wayland, true);
+    }
+    var address = bus_daemon.get_bus_address ();
+    if (!Gtk.init_check ()) {
         return 77;
     }
 
@@ -207,8 +217,5 @@ int main (string[] args) {
 
     Test.add_func ("/view/drives", test_drives);
     Test.add_func ("/view/mount", test_mount_and_unmount);
-    var status = Test.run ();
-
-    bus.force_exit ();
-    return status;
+    return Test.run ();
 }

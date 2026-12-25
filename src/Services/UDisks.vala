@@ -114,7 +114,12 @@ public class Disks.UDisksClient : Object {
                 DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, int.MAX
             );
         } catch (Error e) {
+            var name = DBusError.get_remote_error (e);
             DBusError.strip_remote_error (e);
+            /* Stripped of its name, a closed password prompt would be reported as a failure */
+            if (name == NAME + ".Error.NotAuthorizedDismissed") {
+                throw new IOError.CANCELLED (e.message);
+            }
             throw e;
         }
     }

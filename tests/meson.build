@@ -14,6 +14,16 @@ test_view = executable(
 )
 test('view', test_view, args: [meson.current_source_dir() / 'fixtures'], env: ['GSETTINGS_BACKEND=memory'])
 
+test_actions = executable(
+    'test-actions',
+    ui_sources + files('ActionsTest.vala'),
+    config_vala,
+    dependencies: ui_deps,
+    build_by_default: false,
+)
+test('actions', test_actions, args: [meson.current_source_dir() / 'fixtures'], env: ['GSETTINGS_BACKEND=memory'],
+     timeout: 90)
+
 python = find_program('python3')
 test('helper', python, args: [files('test_helper.py')])
 

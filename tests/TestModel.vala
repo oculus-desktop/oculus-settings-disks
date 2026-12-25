@@ -28,47 +28,47 @@ void test_parser () {
     unowned var system = snapshot.drive (DRIVES + "system");
     assert_cmpuint (system.partitions.length, CompareOperator.EQ, 3);
     assert_cmpstr (system.table_type, CompareOperator.EQ, "gpt");
-    assert (system.health.state == HealthState.GOOD);
+    assert_cmpint (system.health.state, CompareOperator.EQ, HealthState.GOOD);
     assert_cmpuint ((uint) system.health.power_on_seconds, CompareOperator.EQ, 2150 * 3600);
 
     unowned var data = snapshot.drive (DRIVES + "data");
-    assert (data.health.state == HealthState.WARNING);
-    assert (data.health.testing);
-    assert (data.partitions[1].locked);
+    assert_cmpint (data.health.state, CompareOperator.EQ, HealthState.WARNING);
+    assert_true (data.health.testing);
+    assert_true (data.partitions[1].locked);
 
     unowned var stick = snapshot.drive (DRIVES + "stick");
-    assert (stick.is_external);
+    assert_true (stick.is_external);
     assert_cmpuint (stick.volumes ().length, CompareOperator.EQ, 1);
     assert_cmpuint (snapshot.drive (DRIVES + "reader").volumes ().length, CompareOperator.EQ, 0);
 
     var home = snapshot.volumes[BLOCKS + "loop0"];
     assert_cmpstr (home.content ().label, CompareOperator.EQ, "sam");
-    assert (home.mounted);
+    assert_true (home.mounted);
 }
 
 void test_live () {
-    assert (Live.command_line_is_live ("BOOT_IMAGE=/vmlinuz root=live:CDLABEL=OCULUS rd.live.image quiet\n"));
-    assert (!Live.command_line_is_live ("root=UUID=1234 rd.live.ram=1 ro"));
+    assert_true (Live.command_line_is_live ("BOOT_IMAGE=/vmlinuz root=live:CDLABEL=OCULUS rd.live.image quiet\n"));
+    assert_false (Live.command_line_is_live ("root=UUID=1234 rd.live.ram=1 ro"));
 }
 
 void test_proposal () {
     var proposal = Proposal.whole_drive (64 * GIB);
-    assert (proposal.problem () == null);
+    assert_null (proposal.problem ());
     assert_cmpuint (proposal.parts.length, CompareOperator.EQ, 3);
-    assert (proposal.offset_of (0) == 1024 * 1024);
-    assert (proposal.offset_of (1) == proposal.offset_of (0) + Proposal.EFI_SIZE);
-    assert (proposal.offset_of (2) + proposal.size_of (proposal.parts[2]) == 64 * GIB - 1024 * 1024);
+    assert_true (proposal.offset_of (0) == 1024 * 1024);
+    assert_true (proposal.offset_of (1) == proposal.offset_of (0) + Proposal.EFI_SIZE);
+    assert_true (proposal.offset_of (2) + proposal.size_of (proposal.parts[2]) == 64 * GIB - 1024 * 1024);
 
     proposal.add_data (40 * GIB);
-    assert (proposal.problem () != null);
+    assert_nonnull (proposal.problem ());
     proposal.parts[3].size = 2 * GIB;
-    assert (proposal.problem () == null);
+    assert_null (proposal.problem ());
     proposal.move_up (3);
-    assert (proposal.parts[2].role == Proposal.Role.DATA);
-    assert (proposal.offset_of (3) == proposal.offset_of (2) + 2 * GIB);
+    assert_cmpint (proposal.parts[2].role, CompareOperator.EQ, Proposal.Role.DATA);
+    assert_true (proposal.offset_of (3) == proposal.offset_of (2) + 2 * GIB);
 
-    assert (Proposal.whole_drive (29 * GIB).problem () != null);
-    assert (Proposal.whole_drive (30 * GIB).problem () == null);
+    assert_nonnull (Proposal.whole_drive (29 * GIB).problem ());
+    assert_null (Proposal.whole_drive (30 * GIB).problem ());
 }
 
 void test_alongside () {
@@ -79,13 +79,13 @@ void test_alongside () {
     rooms.add (shrinking);
     rooms.add (free);
 
-    assert (shrinking.maximum == 90 * GIB);
-    assert (Alongside.best (rooms, 32 * GIB) == free);
-    assert (Alongside.best (rooms, 60 * GIB) == shrinking);
-    assert (Alongside.best (rooms, 100 * GIB) == null);
-    assert (shrinking.shrunk_size (60 * GIB) == 150 * GIB);
-    assert (shrinking.proposal (60 * GIB).start == 151 * GIB);
-    assert (shrinking.shrunk_size (10 * GIB) == 200 * GIB);
+    assert_true (shrinking.maximum == 90 * GIB);
+    assert_true (Alongside.best (rooms, 32 * GIB) == free);
+    assert_true (Alongside.best (rooms, 60 * GIB) == shrinking);
+    assert_null (Alongside.best (rooms, 100 * GIB));
+    assert_true (shrinking.shrunk_size (60 * GIB) == 150 * GIB);
+    assert_true (shrinking.proposal (60 * GIB).start == 151 * GIB);
+    assert_true (shrinking.shrunk_size (10 * GIB) == 200 * GIB);
 }
 
 void test_icons () {
@@ -112,7 +112,7 @@ void test_icons () {
     /* Soldered eMMC is not a card */
     var emmc = new Disks.Drive () { connection_bus = "sdio", media_compatibility = { "flash_mmc" } };
     emmc.removable = false;
-    assert (emmc.icon_name != "media-flash");
+    assert_cmpstr (emmc.icon_name, CompareOperator.NE, "media-flash");
 }
 
 void test_protection () {
@@ -137,13 +137,13 @@ void test_layout () {
     unowned var data = snapshot.drive (DRIVES + "data");
     var segments = Layout.segments (data);
     assert_cmpuint (segments.length, CompareOperator.EQ, 3);
-    assert (segments[2].free);
-    assert (segments[2].offset == Layout.MIB + 1300 * GIB);
-    assert (segments[2].offset + segments[2].size == 2000 * GIB - Layout.MIB);
+    assert_true (segments[2].free);
+    assert_true (segments[2].offset == Layout.MIB + 1300 * GIB);
+    assert_true (segments[2].offset + segments[2].size == 2000 * GIB - Layout.MIB);
 
     /* Only the last partition has room to grow into */
-    assert (Layout.maximum_size (data, data.partitions[0]) == data.partitions[0].size);
-    assert (Layout.maximum_size (data, data.partitions[1]) == 2000 * GIB - Layout.MIB - data.partitions[1].offset);
+    assert_true (Layout.maximum_size (data, data.partitions[0]) == data.partitions[0].size);
+    assert_true (Layout.maximum_size (data, data.partitions[1]) == 2000 * GIB - Layout.MIB - data.partitions[1].offset);
 
     var stick = Layout.segments (snapshot.drive (DRIVES + "stick"));
     assert_cmpuint (stick.length, CompareOperator.EQ, 1);
@@ -154,27 +154,27 @@ void test_resize () {
     const uint64 EXT4 = Filesystems.OFFLINE_SHRINK | Filesystems.OFFLINE_GROW | Filesystems.ONLINE_GROW;
     const uint64 NTFS = Filesystems.OFFLINE_SHRINK | Filesystems.OFFLINE_GROW;
 
-    assert (Filesystems.resize_method (BTRFS, true, true, false) == Filesystems.ResizeMethod.ONLINE);
-    assert (Filesystems.resize_method (BTRFS, false, true, false) == Filesystems.ResizeMethod.ONLINE_AFTER_MOUNT);
-    assert (Filesystems.resize_method (EXT4, true, false, false) == Filesystems.ResizeMethod.ONLINE);
-    assert (Filesystems.resize_method (EXT4, true, true, false) == Filesystems.ResizeMethod.OFFLINE_AFTER_UNMOUNT);
+    assert_cmpint (Filesystems.resize_method (BTRFS, true, true, false), CompareOperator.EQ, Filesystems.ResizeMethod.ONLINE);
+    assert_cmpint (Filesystems.resize_method (BTRFS, false, true, false), CompareOperator.EQ, Filesystems.ResizeMethod.ONLINE_AFTER_MOUNT);
+    assert_cmpint (Filesystems.resize_method (EXT4, true, false, false), CompareOperator.EQ, Filesystems.ResizeMethod.ONLINE);
+    assert_cmpint (Filesystems.resize_method (EXT4, true, true, false), CompareOperator.EQ, Filesystems.ResizeMethod.OFFLINE_AFTER_UNMOUNT);
     /* A system volume cannot be unmounted */
-    assert (Filesystems.resize_method (EXT4, true, true, true) == Filesystems.ResizeMethod.NOT_SUPPORTED);
-    assert (Filesystems.resize_method (NTFS, false, true, false) == Filesystems.ResizeMethod.OFFLINE);
-    assert (Filesystems.resize_method (0, false, false, false) == Filesystems.ResizeMethod.NOT_SUPPORTED);
+    assert_cmpint (Filesystems.resize_method (EXT4, true, true, true), CompareOperator.EQ, Filesystems.ResizeMethod.NOT_SUPPORTED);
+    assert_cmpint (Filesystems.resize_method (NTFS, false, true, false), CompareOperator.EQ, Filesystems.ResizeMethod.OFFLINE);
+    assert_cmpint (Filesystems.resize_method (0, false, false, false), CompareOperator.EQ, Filesystems.ResizeMethod.NOT_SUPPORTED);
 
-    assert (Filesystems.minimum_size (100 * GIB, 1000 * GIB, true) == 200 * GIB);
-    assert (Filesystems.minimum_size (100 * GIB, 1000 * GIB, false) == 105 * GIB);
+    assert_true (Filesystems.minimum_size (100 * GIB, 1000 * GIB, true) == 200 * GIB);
+    assert_true (Filesystems.minimum_size (100 * GIB, 1000 * GIB, false) == 105 * GIB);
 }
 
 void test_home_size () {
     var range = HomeSize.range (700 * GIB, 500 * GIB, 200 * GIB, 1000 * GIB);
-    assert (range.minimum == 550 * GIB);
-    assert (range.maximum == 800 * GIB);
+    assert_true (range.minimum == 550 * GIB);
+    assert_true (range.maximum == 800 * GIB);
 
     /* Less free than the reserve: it cannot grow */
     range = HomeSize.range (700 * GIB, 500 * GIB, 40 * GIB, 1000 * GIB);
-    assert (range.maximum == 700 * GIB);
+    assert_true (range.maximum == 700 * GIB);
 }
 
 int main (string[] args) {
