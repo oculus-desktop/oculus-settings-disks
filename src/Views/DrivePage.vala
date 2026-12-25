@@ -33,6 +33,9 @@ public class Disks.DrivePage : Switchboard.SettingsPage {
             drive_path: drive.path,
             header: drive.is_loop ? _("Disk Images") : (drive.is_external ? _("Removable") : _("Internal")),
             title: drive.name,
+            description: drive.is_loop
+                ? _("View and change the partitions in this disk image.")
+                : _("View and change the partitions on this drive."),
             icon: new ThemedIcon (drive.icon_name),
             show_end_title_buttons: true
         );
