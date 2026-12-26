@@ -118,9 +118,25 @@ DisksView open_view (Gtk.Window window) {
     return view;
 }
 
+/* The page of the case that is running, in a window of its own */
+Gtk.Window window;
+DisksView view;
+
+void set_up (void* fixture) {
+    window = new Gtk.Window ();
+    view = open_view (window);
+    calls_lock.lock ();
+    calls.remove_range (0, calls.length);
+    calls_lock.unlock ();
+}
+
+void tear_down (void* fixture) {
+    window.destroy ();
+    window = null;
+    view = null;
+}
+
 void test_drives () {
-    var window = new Gtk.Window ();
-    var view = open_view (window);
 
     /* The home's disk image belongs to the system drive, so it has no page of its own */
     assert_nonnull (stack_of (view).get_child_by_name (UDISKS_ROOT + "/drives/system"));
@@ -146,16 +162,9 @@ void test_drives () {
 
     assert_true (view.show_drive (2));
     assert_false (view.show_drive (9));
-    window.destroy ();
 }
 
 void test_mount_and_unmount () {
-    var window = new Gtk.Window ();
-    var view = open_view (window);
-    calls_lock.lock ();
-    calls.remove_range (0, calls.length);
-    calls_lock.unlock ();
-
     button (page (view, "stick"), "Mount").clicked ();
     settle (300);
     button (page (view, "data"), "Unmount").clicked ();
@@ -165,10 +174,9 @@ void test_mount_and_unmount () {
     var made = string.joinv (",", calls.data);
     calls_lock.unlock ();
     assert_cmpstr (made, CompareOperator.EQ, "Filesystem.Mount %ssdb,Filesystem.Unmount %ssda1".printf (BLOCK_PATHS, BLOCK_PATHS));
-    window.destroy ();
 }
 
-/* Never released: its watcher ends the daemon with this process */
+/* Never released, only stopped once the tests are over */
 TestDBus bus_daemon;
 
 int main (string[] args) {
@@ -215,7 +223,11 @@ int main (string[] args) {
         error ("%s", e.message);
     }
 
-    Test.add_func ("/view/drives", test_drives);
-    Test.add_func ("/view/mount", test_mount_and_unmount);
-    return Test.run ();
+    var suite = new TestSuite ("view");
+    suite.add (new TestCase ("drives", set_up, (fixture) => test_drives (), tear_down));
+    suite.add (new TestCase ("mount", set_up, (fixture) => test_mount_and_unmount (), tear_down));
+    TestSuite.get_root ().add_suite ((owned) suite);
+    var status = Test.run ();
+    bus_daemon.stop ();
+    return status;
 }

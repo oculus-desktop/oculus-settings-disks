@@ -770,7 +770,7 @@ void test_home () {
     }
 }
 
-/* Never released: its watcher ends the daemon with this process */
+/* Stopped after the cases, and never released */
 TestDBus bus_daemon;
 
 int main (string[] args) {
@@ -861,6 +861,7 @@ if [ -f "%s/reply-$name" ]; then cat "%s/reply-$name"; else echo '{}'; fi
     add ("health", test_health);
     add ("home", test_home);
     var status = Test.run ();
+    bus_daemon.stop ();
 
     DirUtils.remove (games);
     try {

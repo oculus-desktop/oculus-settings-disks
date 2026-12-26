@@ -21,8 +21,18 @@ Snapshot load () {
     }
 }
 
+/* The fixture computer, parsed afresh for each case that looks at it */
+Snapshot snapshot;
+
+void set_up (void* fixture) {
+    snapshot = load ();
+}
+
+void tear_down (void* fixture) {
+    snapshot = null;
+}
+
 void test_parser () {
-    var snapshot = load ();
     assert_cmpuint (snapshot.drives.length, CompareOperator.EQ, 5);
 
     unowned var system = snapshot.drive (DRIVES + "system");
@@ -116,7 +126,6 @@ void test_icons () {
 }
 
 void test_protection () {
-    var snapshot = load ();
     var protection = new Protection (snapshot);
 
     foreach (unowned var name in new string[] { "nvme0n1p1", "nvme0n1p2", "nvme0n1p3", "loop0", "dm_0" }) {
@@ -133,7 +142,6 @@ void test_protection () {
 }
 
 void test_layout () {
-    var snapshot = load ();
     unowned var data = snapshot.drive (DRIVES + "data");
     var segments = Layout.segments (data);
     assert_cmpuint (segments.length, CompareOperator.EQ, 3);
@@ -185,10 +193,10 @@ int main (string[] args) {
     Test.add_func ("/model/proposal", test_proposal);
     Test.add_func ("/model/alongside", test_alongside);
     Test.add_func ("/model/live", test_live);
-    Test.add_func ("/parser", test_parser);
+    TestSuite.get_root ().add (new TestCase ("parser", set_up, (fixture) => test_parser (), tear_down));
     Test.add_func ("/icons", test_icons);
-    Test.add_func ("/protection", test_protection);
-    Test.add_func ("/layout", test_layout);
+    TestSuite.get_root ().add (new TestCase ("protection", set_up, (fixture) => test_protection (), tear_down));
+    TestSuite.get_root ().add (new TestCase ("layout", set_up, (fixture) => test_layout (), tear_down));
     Test.add_func ("/resize", test_resize);
     Test.add_func ("/home-size", test_home_size);
     return Test.run ();
