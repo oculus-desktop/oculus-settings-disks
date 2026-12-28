@@ -1,0 +1,34 @@
+* Sat Dec 26 2026 Oculus Desktop <noreply@oculus-desktop.invalid> - 27.0-11
+- test: use GLib fixtures for the model and view cases
+
+* Fri Dec 25 2026 Oculus Desktop <noreply@oculus-desktop.invalid> - 27.0-10
+- test: cover what the drive page's buttons do; say nothing when a password prompt is closed
+
+* Fri Dec 25 2026 Oculus Desktop <noreply@oculus-desktop.invalid> - 27.0-9
+- ci: release from a green main
+- test: drive the page against a fake UDisks; run tests in CI
+
+* Fri Dec 25 2026 Oculus Desktop <noreply@oculus-desktop.invalid> - 27.0-8
+- Describe every settings page
+
+* Tue Dec 22 2026 Oculus Desktop <noreply@oculus-desktop.invalid> - 27.0-7
+- Use For Games: flag a partition so the game launchers can use it wherever it is mounted
+* Sat Dec 19 2026 Oculus Desktop <noreply@oculus-desktop.invalid> - 27.0-7
+- Do not ask for the recovery key after an interrupted encryption
+
+* Sat Dec 19 2026 Oculus Desktop <noreply@oculus-desktop.invalid> - 27.0-5
+- Show that home folder sizes are being calculated, and calculate them faster
+
+* Sat Dec 19 2026 Oculus Desktop <noreply@oculus-desktop.invalid> - 27.0-4
+- Show how much space home folders take; fix a crash while the page loads
+
+* Sat Dec 19 2026 Oculus Desktop <noreply@oculus-desktop.invalid> - 27.0-3
+- Replace a letter recovery key with words
+
+* Wed Dec 16 2026 Oculus Desktop <noreply@oculus-desktop.invalid> - 27.0-2
+- Default layout and Install Alongside on the installation medium, move partitions, EFI and swap partitions
+- Fix shrinking an unmounted ext4 volume
+
+* Wed Dec 16 2026 Oculus Desktop <noreply@oculus-desktop.invalid> - 27.0-1
+- First release
+
