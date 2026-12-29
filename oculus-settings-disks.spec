@@ -18,10 +18,10 @@ BuildRequires:  python3
 BuildRequires:  pkgconfig(gee-0.8)
 BuildRequires:  pkgconfig(gio-2.0)
 BuildRequires:  pkgconfig(glib-2.0)
-BuildRequires:  pkgconfig(granite-7)
+BuildRequires:  pkgconfig(granite-9)
 BuildRequires:  pkgconfig(gtk4)
 BuildRequires:  pkgconfig(json-glib-1.0)
-BuildRequires:  pkgconfig(switchboard-3)
+BuildRequires:  pkgconfig(orbylissettings)
 
 Requires:       cryptsetup
 Requires:       polkit
@@ -56,7 +56,7 @@ resize, encrypt and check them.
 %files
 %license LICENSE
 %doc README.md
-%{_libdir}/switchboard-3/hardware/libdisks.so
+%{_libdir}/orbylissettings/hardware/libdisks.so
 %{_libexecdir}/oculus-disks-helper
 %{_datadir}/icons/hicolor/scalable/devices/oculus-drive-*.svg
 %{_datadir}/polkit-1/actions/com.oculusdesktop.disks.policy

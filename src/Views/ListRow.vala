@@ -36,9 +36,9 @@ public class Disks.ListRow : Gtk.ListBoxRow {
     /* A card of rows under a header, as on the other settings pages */
     public static Gtk.ListBox section (Gtk.Box parent, string title, string description = "") {
         var list = new Gtk.ListBox () { selection_mode = NONE, overflow = HIDDEN };
-        list.add_css_class (Granite.STYLE_CLASS_RICH_LIST);
-        list.add_css_class (Granite.STYLE_CLASS_CARD);
-        list.add_css_class (Granite.STYLE_CLASS_ROUNDED);
+        list.add_css_class ("rich-list");
+        list.add_css_class ("card");
+        list.add_css_class ("rounded");
 
         var header = new Granite.HeaderLabel (title) { mnemonic_widget = list };
         if (description != "") {

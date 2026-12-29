@@ -21,8 +21,8 @@ int main (string[] args) {
         settings.gtk_theme_name = "io.elementary.stylesheet.blueberry";
         settings.gtk_icon_theme_name = "elementary";
         settings.gtk_font_name = "Inter 9";
-        settings.gtk_application_prefer_dark_theme =
-            Environment.get_variable ("DISKS_PREVIEW_DARK") != null;
+        settings.gtk_interface_color_scheme = Environment.get_variable ("DISKS_PREVIEW_DARK") != null
+            ? Gtk.InterfaceColorScheme.DARK : Gtk.InterfaceColorScheme.LIGHT;
 
         /* The parts of System Settings' own stylesheet that lay out a page's header */
         var provider = new Gtk.CssProvider ();

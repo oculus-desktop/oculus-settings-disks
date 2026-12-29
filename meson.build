@@ -59,10 +59,10 @@ ui_sources = model_sources + service_sources + files(
     'src/Views/PartitionBar.vala',
 )
 
-switchboard_dep = dependency('switchboard-3')
+switchboard_dep = dependency('orbylissettings')
 ui_deps = common_deps + [
     dependency('gtk4', version: '>=4.14'),
-    dependency('granite-7', version: '>=7.6.0'),
+    dependency('granite-9', version: '>=9.0.0'),
     dependency('json-glib-1.0'),
     dependency('gee-0.8'),
     switchboard_dep,
